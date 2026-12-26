@@ -1,0 +1,113 @@
+{
+ "orders": 15000,
+ "runs": 9,
+ "load": {
+  "schema_s": 0.08,
+  "data_with_derivation_s": 7.06,
+  "stated": 62726,
+  "derived": 83017
+ },
+ "questions": [
+  {
+   "id": "Q1",
+   "about": "orders per main line in a year",
+   "rows": 8,
+   "plain": 47.9,
+   "sirdarstore": 94.1,
+   "same_rows": true
+  },
+  {
+   "id": "Q2",
+   "about": "amount per month for one main line",
+   "rows": 12,
+   "plain": 13.6,
+   "sirdarstore": 42.4,
+   "same_rows": true
+  },
+  {
+   "id": "Q3",
+   "about": "everything that is an order",
+   "rows": 1,
+   "plain": 84.3,
+   "sirdarstore": 13.9,
+   "same_rows": true
+  },
+  {
+   "id": "Q4",
+   "about": "amount per campaign",
+   "rows": 12,
+   "plain": 5.2,
+   "sirdarstore": 18.4,
+   "same_rows": true
+  },
+  {
+   "id": "Q5",
+   "about": "returns per main line in one month",
+   "rows": 8,
+   "plain": 5.2,
+   "sirdarstore": 9.0,
+   "same_rows": true
+  },
+  {
+   "id": "Q6",
+   "about": "a whole year: every order with day, amount, kind and main line",
+   "rows": 4918,
+   "plain": 676.9,
+   "sirdarstore": 460.3,
+   "same_rows": true
+  },
+  {
+   "id": "Q7",
+   "about": "orders of one sub line (the same query both ways)",
+   "rows": 378,
+   "plain": 2.9,
+   "sirdarstore": 7.1,
+   "same_rows": true
+  }
+ ],
+ "writes": {
+  "before": 1806,
+  "insert_one_ms": 31.9,
+  "after_insert": 1807,
+  "move_to_other_line_ms": 65.9,
+  "after_move": 1806,
+  "own_class_ms": 44.4,
+  "after_own_class": 1807,
+  "use_offer_ms": 44.4,
+  "credited_to_nodes": 3,
+  "delete_one_ms": 77.0,
+  "after_delete": 1806,
+  "insert_500_ms": 402.1,
+  "after_500": 2306
+ },
+ "verify": {
+  "seconds": 4.2,
+  "differences": {
+   "urn:bench:ontology/inferred": [
+    0,
+    0
+   ],
+   "urn:bench:shop:north": [
+    0,
+    0
+   ]
+  }
+ },
+ "two_graphs": {
+  "south_has": 400,
+  "south_sees_of_its_own": 400,
+  "south_sees_of_north": 0
+ },
+ "timeout": {
+  "asked_s": 2,
+  "outcome": "HTTP 503",
+  "returned_after_s": 2.0,
+  "next_query_ms": 6.2
+ },
+ "restart": {
+  "seconds": 2.23,
+  "quads_before": 159022,
+  "quads_after": 159022,
+  "count_after": 2306
+ }
+}

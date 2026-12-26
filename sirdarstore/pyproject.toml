@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sirdarstore"
+description = "A graph store on Oxigraph with RDFS and OWL 2 RL reasoning in a derived graph per data graph, embedded or as a SPARQL service."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+authors = [{ name = "Niklas Emegård" }]
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database :: Database Engines/Servers",
+]
+keywords = ["RDF", "SPARQL", "OWL", "RDFS", "reasoner", "Oxigraph", "triple store"]
+requires-python = ">=3.11"
+dependencies = ["pyoxigraph>=0.5,<0.6"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Oxigraph = "https://github.com/oxigraph/oxigraph"
+
+[project.scripts]
+sirdarstore = "sirdarstore.__main__:main"
+
+[tool.setuptools]
+packages = ["sirdarstore"]
+
+[tool.setuptools.dynamic]
+version = { attr = "sirdarstore.__version__" }

@@ -1,0 +1,281 @@
+"""Inference per graph, kept up to date, and the store on disk."""
+
+import pytest
+
+from sirdarstore import Engine, Inference, Reasoning, ReasoningError, Settings, StoreError, WriteRefused
+from sirdarstore.update import UpdateRefused
+
+PRE = ("PREFIX ex: <http://example.org/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n"
+       "PREFIX owl: <http://www.w3.org/2002/07/owl#>\n")
+SCHEMA = "urn:t:schema"
+NORTH, SOUTH = "urn:t:shop:north", "urn:t:shop:south"
+BOTH = Reasoning(rdfs=True, owl_rl=True)
+
+
+def make(tmp_path=None, reasoning: Reasoning = BOTH) -> Engine:
+    engine = Engine(Settings(data_dir=tmp_path, schema_graphs=[SCHEMA], inference=[Inference("urn:t:shop:")],
+                             reasoning=reasoning))
+    engine.open()
+    return engine
+
+
+def seed(engine: Engine) -> None:
+    # The calendar and the campaigns come from the ontology: a transitive property, an inverse and two chains.
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{SCHEMA}> {{
+        ex:Apples rdfs:subClassOf ex:Fruit . ex:Fruit rdfs:subClassOf ex:Order . ex:Nails rdfs:subClassOf ex:Hardware .
+        ex:Hardware rdfs:subClassOf ex:Order .
+        ex:inMonth rdfs:subPropertyOf ex:within . ex:within a owl:TransitiveProperty .
+        ex:placedOn rdfs:subPropertyOf ex:inPeriod ; rdfs:range ex:Day .
+        ex:inPeriod owl:propertyChainAxiom ( ex:placedOn ex:within ) .
+        ex:hasPart a owl:TransitiveProperty . ex:partOf owl:inverseOf ex:hasPart .
+        ex:usedOffer rdfs:subPropertyOf ex:creditedTo ; rdfs:domain ex:Discounted .
+        ex:creditedTo owl:propertyChainAxiom ( ex:usedOffer ex:partOf ) }} }}""")
+    for shop, graph in (("north", NORTH), ("south", SOUTH)):
+        engine.update(PRE + f"""INSERT DATA {{ GRAPH <{graph}> {{
+            ex:{shop}-d1 ex:inMonth ex:{shop}-m1 . ex:{shop}-m1 ex:inMonth ex:{shop}-y1 .
+            ex:{shop}-campaign ex:hasPart ex:{shop}-promotion . ex:{shop}-promotion ex:hasPart ex:{shop}-offer .
+            ex:{shop}-o1 a ex:Apples ; ex:placedOn ex:{shop}-d1 ; ex:usedOffer ex:{shop}-offer .
+            ex:{shop}-o2 a ex:Nails ; ex:placedOn ex:{shop}-d1 }} }}""")
+
+
+def count(engine: Engine, pattern: str, graphs: list[str]) -> int:
+    import json
+    import pyoxigraph as ox
+    _, body = engine.query(PRE + f"SELECT (COUNT(*) AS ?n) WHERE {{ {pattern} }}", graphs, [],
+                           {"solutions": ("json", ox.QueryResultsFormat.JSON), "triples": ("nt", ox.RdfFormat.N_TRIPLES)})
+    return int(json.loads(body)["results"]["bindings"][0]["n"]["value"])
+
+
+def north_view() -> list[str]:
+    return [SCHEMA, NORTH, NORTH + "/inferred"]
+
+
+def test_derived_statements_stay_with_their_graph():
+    engine = make()
+    seed(engine)
+    assert count(engine, "?order a ex:Order", north_view()) == 2  # the two of the other graph are not seen
+    assert count(engine, "?order a ex:Fruit", north_view()) == 1
+    assert count(engine, "ex:north-o1 ex:inPeriod ?p", north_view()) == 3  # day, month, year
+    assert count(engine, "ex:north-o1 ex:creditedTo ?n", north_view()) == 3  # offer, promotion, campaign
+    assert count(engine, "ex:north-d1 a ex:Day", north_view()) == 1  # range
+    # what is stated is not derived a second time: read together, it is there once
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o1 a ex:Fruit }} }}")
+    assert count(engine, "ex:north-o1 a ex:Fruit", north_view()) == 1
+    engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ ex:north-o1 a ex:Fruit }} }}")
+    assert count(engine, "ex:north-o1 a ex:Fruit", north_view()) == 1
+    assert count(engine, "ex:north-o1 a ex:Discounted", north_view()) == 1  # domain
+    assert count(engine, "?s ?p ?o", [SOUTH + "/inferred"]) == count(engine, "?s ?p ?o", [NORTH + "/inferred"])
+
+
+def test_writes_are_followed_and_match_a_full_derivation():
+    engine = make()
+    seed(engine)
+    g = f"GRAPH <{NORTH}>"
+    # move the order to another product line
+    engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:north-o1 a ex:Apples }} }} ; INSERT DATA {{ {g} {{ ex:north-o1 a ex:Nails }} }}")
+    assert count(engine, "ex:north-o1 a ex:Fruit", north_view()) == 0
+    assert count(engine, "ex:north-o1 a ex:Hardware", north_view()) == 1
+    # a class stated in the data graph itself, while the store runs
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:Pears rdfs:subClassOf ex:Fruit . ex:north-o2 a ex:Pears }} }}")
+    assert count(engine, "ex:north-o2 a ex:Fruit", north_view()) == 1
+    # the campaign is cut: the offer leaves its promotion, so the campaign is no longer credited
+    result = engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:north-promotion ex:hasPart ex:north-offer }} }}")
+    assert not result.full_recompute
+    assert count(engine, "ex:north-o1 ex:creditedTo ex:north-campaign", north_view()) == 0
+    assert count(engine, "ex:north-o1 ex:creditedTo ex:north-offer", north_view()) == 1
+    # the month moves to another year: every order of its days follows
+    engine.update(PRE + f"WITH <{NORTH}> DELETE {{ ex:north-m1 ex:inMonth ?y }} INSERT {{ ex:north-m1 ex:inMonth ex:north-y2 }} WHERE {{ ex:north-m1 ex:inMonth ?y }}")
+    assert count(engine, "?order ex:inPeriod ex:north-y2", north_view()) == 2
+    assert count(engine, "?order ex:inPeriod ex:north-y1", north_view()) == 0
+    engine.update(PRE + f"DELETE WHERE {{ {g} {{ ex:north-o2 ?p ?o }} }}")
+    assert count(engine, "ex:north-o2 ?p ?o", north_view()) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_a_schema_change_derives_every_graph_again():
+    engine = make()
+    seed(engine)
+    result = engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Order rdfs:subClassOf ex:Thing }} }}")
+    assert sorted(result.full_recompute) == [NORTH, SOUTH]
+    assert count(engine, "?order a ex:Thing", north_view()) == 2
+
+
+def test_a_refused_write_changes_nothing():
+    engine = make()
+    seed(engine)
+    before = len(engine.store)
+    with pytest.raises(WriteRefused):
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o9 a ex:Nails }} }} ; "
+                            f"INSERT DATA {{ GRAPH <{NORTH}/inferred> {{ ex:x a ex:Fruit }} }}")
+    with pytest.raises(UpdateRefused):
+        engine.update("LOAD <http://example.org/x>")
+    assert len(engine.store) == before
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_the_store_comes_back_from_disk(tmp_path):
+    engine = make(tmp_path)
+    seed(engine)
+    quads, seq = len(engine.store), engine.seq
+    engine.close()
+    again = make(tmp_path)
+    assert (len(again.store), again.seq) == (quads, seq)
+    assert count(again, "ex:north-o1 ex:creditedTo ?n", north_view()) == 3
+    again.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o3 a ex:Nails }} }}")
+    again.close()
+    # a last record that was cut off is dropped; the rest stands
+    journal = tmp_path / "journal.jsonl"
+    journal.write_bytes(journal.read_bytes() + b'123 {"seq": 99, "d": "", "a": "<urn:a> <urn')
+    third = make(tmp_path)
+    assert count(third, "ex:north-o3 a ex:Hardware", north_view()) == 1
+    third.close()
+
+
+def test_a_damaged_journal_stops_the_start(tmp_path):
+    engine = make(tmp_path)
+    seed(engine)
+    engine.close()
+    journal = tmp_path / "journal.jsonl"
+    lines = journal.read_bytes().split(b"\n")
+    assert len(lines) > 2
+    lines[0] = lines[0][:-5] + b"xxxxx"
+    journal.write_bytes(b"\n".join(lines))
+    with pytest.raises(StoreError):
+        make(tmp_path)
+
+
+def test_two_processes_cannot_hold_one_store(tmp_path):
+    engine = make(tmp_path)
+    with pytest.raises(StoreError):
+        make(tmp_path)
+    engine.close()
+
+
+def test_a_removal_in_a_circle_leaves_nothing_behind():
+    # Three nodes that reach each other through a transitive property: every pair is derived.
+    # When one link goes, nothing may stay that only the old derived statements held up.
+    engine = make()
+    seed(engine)
+    g = f"GRAPH <{NORTH}>"
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:a ex:hasPart ex:b . ex:b ex:hasPart ex:c . ex:c ex:hasPart ex:a }} }}")
+    assert count(engine, "ex:a ex:hasPart ex:a", north_view()) == 1
+    result = engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:c ex:hasPart ex:a }} }}")
+    assert not result.full_recompute
+    assert count(engine, "ex:a ex:hasPart ex:a", north_view()) == 0
+    assert count(engine, "ex:a ex:hasPart ex:c", north_view()) == 1
+    assert count(engine, "ex:c ex:partOf ex:a", north_view()) == 1
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_the_rule_sets_are_switched_by_themselves():
+    rdfs_only = make(reasoning=Reasoning(rdfs=True))
+    seed(rdfs_only)
+    assert count(rdfs_only, "?order a ex:Order", north_view()) == 2
+    assert count(rdfs_only, "ex:north-o1 ex:inPeriod ?p", north_view()) == 1  # the sub property only, no chain
+    owl_without_range = make(reasoning=Reasoning(owl_rl=True, off=("rdfs3",)))
+    seed(owl_without_range)
+    assert count(owl_without_range, "ex:north-o1 ex:inPeriod ?p", north_view()) == 3
+    assert count(owl_without_range, "ex:north-d1 a ex:Day", north_view()) == 0
+    nothing = make(reasoning=Reasoning())
+    seed(nothing)
+    assert count(nothing, "?s ?p ?o", [NORTH + "/inferred"]) == 0
+    with pytest.raises(ReasoningError):
+        Reasoning(rdfs=True, off=("no-such-rule",))
+
+
+def test_an_axiom_in_a_data_graph_is_read():
+    engine = make()
+    seed(engine)
+    g = f"GRAPH <{NORTH}>"
+    result = engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:shippedWith a owl:SymmetricProperty . ex:north-o1 ex:shippedWith ex:north-o2 }} }}")
+    assert result.full_recompute == [NORTH]  # the rules of this graph changed
+    assert count(engine, "ex:north-o2 ex:shippedWith ex:north-o1", north_view()) == 1
+    assert count(engine, "?s ex:shippedWith ?o", [SCHEMA, SOUTH, SOUTH + "/inferred"]) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_the_equality_rules_when_switched_on():
+    engine = make(reasoning=Reasoning(rdfs=True, owl_rl=True, equality=True))
+    seed(engine)
+    g = f"GRAPH <{NORTH}>"
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:north-o1 owl:sameAs ex:twin . ex:twin ex:note 'x' }} }}")
+    assert count(engine, "ex:twin a ex:Fruit", north_view()) == 1  # the twin gets what the order has
+    assert count(engine, "ex:north-o1 ex:note 'x'", north_view()) == 1  # and the other way round
+    engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:north-o1 owl:sameAs ex:twin }} }}")
+    assert count(engine, "ex:twin a ex:Fruit", north_view()) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_a_removal_between_nodes_that_hold_each_other_up_through_an_inverse():
+    # The campaign has its offer through the transitive property, the offer its campaign through the
+    # inverse: each derived statement can give the other back. When the link goes, both must go.
+    engine = make()
+    seed(engine)
+    g = f"GRAPH <{NORTH}>"
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:north-campaign ex:name 'Spring' }} }}")
+    result = engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:north-campaign ex:hasPart ex:north-promotion }} }}")
+    assert not result.full_recompute
+    assert count(engine, "ex:north-campaign ex:hasPart ex:north-offer", north_view()) == 0
+    assert count(engine, "ex:north-o1 ex:creditedTo ex:north-campaign", north_view()) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+    # the same through a symmetric property that only a sub property gives
+    engine.update(PRE + f"""INSERT DATA {{ {g} {{ ex:wifeOf rdfs:subPropertyOf ex:marriedTo . ex:marriedTo a owl:SymmetricProperty .
+        ex:eve ex:wifeOf ex:adam ; ex:name 'Eve' . ex:adam ex:name 'Adam' }} }}""")
+    assert count(engine, "ex:adam ex:marriedTo ex:eve", north_view()) == 1
+    result = engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:eve ex:wifeOf ex:adam }} }}")
+    assert not result.full_recompute
+    assert count(engine, "?a ex:marriedTo ?b", north_view()) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_a_journal_record_that_could_not_be_written_leaves_no_trace(tmp_path, monkeypatch):
+    import os
+    engine = make(tmp_path)
+    seed(engine)
+    real, calls = os.write, []
+
+    def half(fd, data):  # the disk takes half a record, then fails
+        if fd == engine._journal_fd and not calls:
+            calls.append(1)
+            real(fd, bytes(data)[: len(data) // 2])
+            raise OSError(28, "No space left on device")
+        return real(fd, data)
+
+    monkeypatch.setattr(os, "write", half)
+    with pytest.raises(StoreError):
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o7 a ex:Nails }} }}")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o8 a ex:Nails }} }}")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o9 a ex:Nails }} }}")
+    engine.close()
+    again = make(tmp_path)
+    assert count(again, "ex:north-o7 a ex:Nails", north_view()) == 0
+    assert count(again, "?order a ex:Nails", north_view()) == 3  # o2, o8, o9
+    again.close()
+
+
+def test_a_changed_configuration_derives_everything_again(tmp_path):
+    engine = make(tmp_path)
+    seed(engine)
+    engine.update(PRE + "INSERT DATA { GRAPH <urn:t:more> { ex:Apples rdfs:subClassOf ex:Green } }")
+    engine.close()
+    wider = Engine(Settings(data_dir=tmp_path, schema_graphs=[SCHEMA, "urn:t:more"],
+                            inference=[Inference("urn:t:shop:", "/derived")], reasoning=BOTH))
+    wider.open()
+    view = [SCHEMA, "urn:t:more", NORTH, NORTH + "/derived"]
+    assert count(wider, "ex:north-o1 a ex:Green", view) == 1  # the new schema graph is read
+    assert count(wider, "?s ?p ?o", [NORTH + "/inferred"]) == 0  # the graph under the old suffix is gone
+    assert all(diff == [0, 0] for diff in wider.verify().values())
+    wider.close()
+
+
+def test_service_is_off_and_blank_nodes_belong_to_their_request():
+    engine = make()
+    with pytest.raises(UpdateRefused):
+        count(engine, "SERVICE <http://127.0.0.1:9/sparql> { ?s ?p ?o }", [NORTH])
+    with pytest.raises(UpdateRefused):
+        engine.update("INSERT { <urn:a> <urn:p> ?o } WHERE { SERVICE <http://127.0.0.1:9/sparql> { ?s ?p ?o } }")
+    with pytest.raises(UpdateRefused):  # an escaped # in a name does not start a comment that hides the keyword
+        count(engine, "?s ex:p ex:a\\#b . SERVICE <http://127.0.0.1:9/sparql> { ?s ?p ?o }", [NORTH])
+    for value in ("one", "two"):
+        engine.update(f"INSERT DATA {{ GRAPH <urn:t:plain> {{ _:b <urn:name> '{value}' }} }}")
+    assert count(engine, "SELECT DISTINCT ?s WHERE { ?s <urn:name> ?v }", ["urn:t:plain"]) == 2

@@ -1,0 +1,683 @@
+"""The store behind the service: one in-memory pyoxigraph store, kept on disk
+as a snapshot and a journal, with derived graphs kept up to date.
+
+Writes. Every write is applied as quads removed and quads added, one write at
+a time. The journal records exactly those quads, the derived ones included,
+so a restart replays facts and derives nothing.
+
+Inference. A data graph that the configuration names gets a derived graph of
+its own (`<graph><suffix>`), which holds what the rules of reasoner.py give
+for the nodes of that graph, read with the schema graphs and never with
+another data graph, and never a statement that is already stated. A write to
+a data graph derives again only for the subjects it touches and those whose derivation reads them; a write to a schema graph, a
+change of what the rules read from the schema, a blank node in the change or
+too many subjects derive the whole graph again.
+
+Reads do not wait for writes. A read that runs while a write is applied may
+see the written statements a moment before what follows from them, and while
+a whole graph is derived again (or verified) its derived graph is read as it
+is being rebuilt.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import logging
+import os
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Optional
+
+import pyoxigraph as ox
+
+from . import update as upd
+from . import reasoner
+from .reasoner import Reasoning, Rule
+
+logger = logging.getLogger("sirdarstore")
+
+SNAPSHOT = "snapshot.nq"
+META = "snapshot.json"
+JOURNAL = "journal.jsonl"
+LOCK = "LOCK"
+
+
+class StoreError(RuntimeError):
+    """The store cannot start or cannot save a write."""
+
+
+class WriteRefused(ValueError):
+    """The write is not allowed (a derived graph is written by the service only)."""
+
+
+@dataclass
+class Inference:
+    graph_prefix: str
+    derived_suffix: str = "/inferred"
+
+
+@dataclass
+class Settings:
+    data_dir: Optional[Path] = None  # None: in memory only
+    schema_graphs: list[str] = field(default_factory=list)
+    inference: list[Inference] = field(default_factory=list)
+    reasoning: Reasoning = field(default_factory=Reasoning)
+    focus_limit: int = 5000
+    checkpoint_bytes: int = 32 * 1024 * 1024
+    allow_service: bool = False  # SPARQL SERVICE makes the store call other servers
+
+
+@dataclass
+class WriteResult:
+    removed: int = 0
+    added: int = 0
+    derived_removed: int = 0
+    derived_added: int = 0
+    full_recompute: list[str] = field(default_factory=list)
+    seq: int = 0
+
+
+def _nquads(quads: Iterable[ox.Quad]) -> str:
+    return ox.serialize(quads, format=ox.RdfFormat.N_QUADS).decode("utf-8")
+
+
+def _parse_nquads(text: str) -> list[ox.Quad]:
+    return list(ox.parse(text, format=ox.RdfFormat.N_QUADS)) if text else []
+
+
+def _graph_iri(quad: ox.Quad) -> Optional[str]:
+    return quad.graph_name.value if isinstance(quad.graph_name, ox.NamedNode) else None
+
+
+class Engine:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._compiled: dict[str, tuple[list[Rule], str]] = {}  # the rules of each data graph
+        self.store = ox.Store()
+        self.seq = 0
+        self._write_lock = threading.Lock()
+        self._lock_fd: Optional[int] = None
+        self._journal_fd: Optional[int] = None
+        self._running: dict[int, float] = {}
+        self._running_lock = threading.Lock()
+        self._next_query = 0
+        self.broken: Optional[str] = None
+        self._dirty: set[str] = set()
+
+    # ---- graphs ---------------------------------------------------------
+
+    def derived_graph_of(self, graph: Optional[str]) -> Optional[str]:
+        """The derived graph of a data graph, or None when the graph has none."""
+        if graph is None or self.is_derived(graph) or not self.settings.reasoning.active:
+            return None
+        for inf in self.settings.inference:
+            if graph.startswith(inf.graph_prefix):
+                return graph + inf.derived_suffix
+        return None
+
+    def is_derived(self, graph: Optional[str]) -> bool:
+        return graph is not None and any(
+            graph.startswith(inf.graph_prefix) and graph.endswith(inf.derived_suffix) for inf in self.settings.inference)
+
+    def _inferred_data_graphs(self) -> list[str]:
+        return [g.value for g in self.store.named_graphs()
+                if isinstance(g, ox.NamedNode) and self.derived_graph_of(g.value) is not None]
+
+    # ---- start and stop -------------------------------------------------
+
+    def open(self) -> None:
+        directory = self.settings.data_dir
+        if directory is None:
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        self._lock_fd = os.open(directory / LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise StoreError(f"Another process holds the store in {directory}.") from None
+        started = time.perf_counter()
+        meta = {"seq": 0, "rules": None}
+        if (directory / META).exists():
+            meta = json.loads((directory / META).read_text())
+            self.store.load(path=str(directory / SNAPSHOT), format=ox.RdfFormat.N_QUADS)
+        self.seq = meta["seq"]
+        replayed = self._replay(directory / JOURNAL)
+        self._journal_fd = os.open(directory / JOURNAL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        logger.info("store loaded: %d quads, %d journal records, %d ms", len(self.store), replayed,
+                    (time.perf_counter() - started) * 1000)
+        if meta["rules"] != self._digest():
+            # The rules, the schema graphs or the inferred graphs changed (or this is the first
+            # start): what was derived no longer counts.
+            with self._write_lock:
+                self._rederive_everything([Inference(*pair) for pair in meta.get("inference", [])])
+                self._checkpoint()
+        else:
+            for graph in self._inferred_data_graphs():
+                self._compiled[graph] = reasoner.compile(self.store, self._dataset(graph, False), self.settings.reasoning)
+            if replayed:
+                with self._write_lock:
+                    self._checkpoint()
+
+    def close(self) -> None:
+        for fd in (self._journal_fd, self._lock_fd):
+            if fd is not None:
+                os.close(fd)
+        self._journal_fd = self._lock_fd = None
+
+    def _replay(self, path: Path) -> int:
+        if not path.exists():
+            return 0
+        lines = path.read_bytes().split(b"\n")
+        records = 0
+        for number, line in enumerate(lines):
+            if not line:
+                continue
+            last = number >= len(lines) - 2 and not any(lines[number + 1:])
+            try:
+                crc, _, body = line.partition(b" ")
+                if int(crc) != zlib.crc32(body):
+                    raise ValueError("checksum")
+                record = json.loads(body)
+            except ValueError:
+                if last:  # a write that was cut off before it was acknowledged
+                    logger.warning("journal: dropped an unfinished last record")
+                    with open(path, "r+b") as handle:
+                        handle.truncate(sum(len(part) + 1 for part in lines[:number]))
+                    break
+                raise StoreError(f"The journal {path} holds a bad record at line {number + 1}.") from None
+            if record["seq"] <= self.seq:
+                continue
+            if record["seq"] != self.seq + 1:
+                raise StoreError(f"The journal {path} has a gap before record {record['seq']}.")
+            for quad in _parse_nquads(record["d"]):
+                self.store.remove(quad)
+            self.store.extend(_parse_nquads(record["a"]))
+            self.seq = record["seq"]
+            records += 1
+        return records
+
+    def _append(self, removed: Iterable[ox.Quad], added: Iterable[ox.Quad]) -> None:
+        self.seq += 1
+        if self._journal_fd is None:
+            return
+        body = json.dumps({"seq": self.seq, "d": _nquads(removed), "a": _nquads(added)}).encode("utf-8")
+        size = os.fstat(self._journal_fd).st_size
+        try:
+            left = memoryview(str(zlib.crc32(body)).encode() + b" " + body + b"\n")
+            while left:
+                left = left[os.write(self._journal_fd, left):]
+            os.fsync(self._journal_fd)
+        except OSError as exc:
+            self.seq -= 1
+            try:  # nothing of a record that was not saved may stay in the journal
+                os.ftruncate(self._journal_fd, size)
+                os.fsync(self._journal_fd)
+            except OSError:
+                self.broken = "The journal could not be written; restart the service."
+            raise StoreError(f"The write could not be saved ({type(exc).__name__}).") from None
+
+    def _checkpoint(self) -> None:
+        directory = self.settings.data_dir
+        if directory is None:
+            return
+        tmp = directory / (SNAPSHOT + ".tmp")
+        self.store.dump(str(tmp), format=ox.RdfFormat.N_QUADS)
+        with open(tmp, "rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp, directory / SNAPSHOT)
+        meta_tmp = directory / (META + ".tmp")
+        with open(meta_tmp, "w") as handle:
+            json.dump({"seq": self.seq, "rules": self._digest(),
+                       "inference": [[i.graph_prefix, i.derived_suffix] for i in self.settings.inference]}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(meta_tmp, directory / META)
+        # Records up to seq are in the snapshot now; replay skips them, so a crash here loses nothing.
+        if self._journal_fd is not None:
+            os.ftruncate(self._journal_fd, 0)
+            os.fsync(self._journal_fd)
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def checkpoint(self) -> None:
+        with self._write_lock:
+            self._checkpoint()
+
+    # ---- reads ----------------------------------------------------------
+
+    def query(self, text: str, default_graphs: list[str], named_graphs: list[str], formats: dict) -> tuple[str, bytes]:
+        """Runs a query and returns (content type, body). `formats` maps 'solutions'
+        and 'triples' to (content type, pyoxigraph format)."""
+        if not self.settings.allow_service and upd.uses_service(text):
+            raise upd.UpdateRefused("SERVICE is switched off in this store.")
+        with self._timed():
+            options: dict = {}
+            if default_graphs:
+                options["default_graph"] = [ox.NamedNode(g) for g in default_graphs]
+            if named_graphs:
+                options["named_graphs"] = [ox.NamedNode(g) for g in named_graphs]
+            result = self.store.query(text, **options)
+            kind = "triples" if isinstance(result, ox.QueryTriples) else "solutions"
+            content_type, fmt = formats[kind]
+            return content_type, result.serialize(format=fmt)
+
+    @contextlib.contextmanager
+    def _timed(self):
+        """Lets the watchdog see how long the evaluation inside has run."""
+        with self._running_lock:
+            self._next_query += 1
+            ticket = self._next_query
+            self._running[ticket] = time.monotonic()
+        try:
+            yield
+        finally:
+            with self._running_lock:
+                self._running.pop(ticket, None)
+
+    def oldest_query_seconds(self) -> float:
+        with self._running_lock:
+            return time.monotonic() - min(self._running.values()) if self._running else 0.0
+
+    def graph_quads(self, graph: Optional[str]) -> list[ox.Quad]:
+        name = ox.NamedNode(graph) if graph is not None else ox.DefaultGraph()
+        return list(self.store.quads_for_pattern(None, None, None, name))
+
+    # ---- writes ---------------------------------------------------------
+
+    def update(self, text: str) -> WriteResult:
+        steps = upd.parse(text)
+        if not self.settings.allow_service and any(upd.uses_service(step.where) for step in steps):
+            raise upd.UpdateRefused("SERVICE is switched off in this store.")
+        fresh = upd.FreshBlankNodes()
+
+        def changes():
+            for step in steps:
+                if step.kind == "data":
+                    yield upd.data_quads(step.prologue, step.delete, fresh), upd.data_quads(step.prologue, step.insert, fresh)
+                elif step.kind == "clear":
+                    yield self.graph_quads(step.clear_graph), []
+                else:
+                    with self._timed():
+                        pair = upd.template_quads(self.store, step, step.delete), upd.template_quads(self.store, step, step.insert)
+                    yield pair
+
+        return self._write(changes())
+
+    def replace_graph(self, graph: Optional[str], triples: Iterable[ox.Triple]) -> WriteResult:
+        name = ox.NamedNode(graph) if graph is not None else ox.DefaultGraph()
+        new = [ox.Quad(t.subject, t.predicate, t.object, name) for t in triples]
+        return self._write(iter([(None, new)]), replace=graph if graph is not None else "")
+
+    def add_to_graph(self, graph: Optional[str], triples: Iterable[ox.Triple]) -> WriteResult:
+        name = ox.NamedNode(graph) if graph is not None else ox.DefaultGraph()
+        return self._write(iter([([], [ox.Quad(t.subject, t.predicate, t.object, name) for t in triples])]))
+
+    def delete_graph(self, graph: Optional[str]) -> WriteResult:
+        return self._write(iter([(None, [])]), replace=graph if graph is not None else "")
+
+    def _write(self, changes, replace: Optional[str] = None) -> WriteResult:
+        """Applies the (removed, added) pairs in order. `replace` names a graph whose
+        whole content is the removed side of a pair given as None ('' is the default graph)."""
+        if self.broken:
+            raise StoreError(self.broken)
+        with self._write_lock:
+            net_removed: dict[ox.Quad, None] = {}
+            net_added: dict[ox.Quad, None] = {}
+            try:
+                for removed, added in changes:
+                    if removed is None:
+                        removed = self.graph_quads(replace or None)
+                    for quad in list(removed) + list(added):
+                        if self.is_derived(_graph_iri(quad)):
+                            raise WriteRefused(f"The graph {_graph_iri(quad)} holds derived statements and is not written to.")
+                        if not isinstance(quad.object, (ox.NamedNode, ox.BlankNode, ox.Literal)):
+                            raise WriteRefused("A triple term as the object of a statement is not supported.")
+                    keep = set(added)
+                    for quad in dict.fromkeys(removed):
+                        if quad in keep or quad not in self.store:
+                            continue
+                        self.store.remove(quad)
+                        if quad in net_added:
+                            del net_added[quad]
+                        else:
+                            net_removed[quad] = None
+                    fresh = [q for q in dict.fromkeys(added) if q not in self.store]
+                    self.store.extend(fresh)
+                    for quad in fresh:
+                        if quad in net_removed:
+                            del net_removed[quad]
+                        else:
+                            net_added[quad] = None
+                result = WriteResult(removed=len(net_removed), added=len(net_added))
+                derived_removed, derived_added = self._follow(list(net_removed), list(net_added), result)
+            except BaseException:
+                self._undo(net_removed, net_added)
+                self._repair()
+                raise
+            finally:
+                dirty, self._dirty = self._dirty, set()
+            if not (net_removed or net_added or derived_removed or derived_added):
+                return result
+            try:
+                self._append(list(net_removed) + derived_removed, list(net_added) + derived_added)
+            except StoreError:
+                self._undo(net_removed, net_added)
+                self._dirty = dirty
+                self._repair()
+                raise
+            result.seq = self.seq
+            result.derived_removed, result.derived_added = len(derived_removed), len(derived_added)
+            if self._journal_fd is not None and os.fstat(self._journal_fd).st_size > self.settings.checkpoint_bytes:
+                self._checkpoint()
+            return result
+
+    def _undo(self, removed, added) -> None:
+        try:
+            for quad in added:
+                self.store.remove(quad)
+            self.store.extend(list(removed))
+        except Exception:  # the store no longer matches the journal
+            self.broken = "The store stopped accepting writes after a failed write; restart the service."
+            logger.exception("undo failed")
+
+    def _repair(self) -> None:
+        """After a write that was taken back: derives again, in full, the graphs it had begun on."""
+        dirty, self._dirty = self._dirty, set()
+        if self.broken:
+            return
+        try:
+            for graph in dirty:
+                self._full(graph)
+        except Exception:
+            self.broken = "The store stopped accepting writes after a failed write; restart the service."
+            logger.exception("repair failed")
+
+    # ---- inference ------------------------------------------------------
+
+    def _follow(self, gone: list[ox.Quad], came: list[ox.Quad], result: WriteResult) -> tuple[list[ox.Quad], list[ox.Quad]]:
+        """Brings the derived graphs up to date with a change and returns what changed in them."""
+        removed: list[ox.Quad] = []
+        added: list[ox.Quad] = []
+        if not self.settings.reasoning.active or not (gone or came):
+            return removed, added
+        by_graph: dict[Optional[str], tuple[list[ox.Quad], list[ox.Quad]]] = {}
+        for side, quads in enumerate((gone, came)):
+            for quad in quads:
+                by_graph.setdefault(_graph_iri(quad), ([], []))[side].append(quad)
+        if any(g in self.settings.schema_graphs for g in by_graph):
+            targets = {g: None for g in self._inferred_data_graphs()}
+            # A data graph that this write emptied has nothing left to derive from.
+            targets.update({g: None for g in by_graph if self.derived_graph_of(g) is not None})
+        else:
+            targets = {g: sides for g, sides in by_graph.items() if self.derived_graph_of(g) is not None}
+        for graph, sides in targets.items():
+            self._dirty.add(graph)
+            change = None
+            if sides is not None and graph in self._compiled:
+                rules = self._compiled[graph][0]
+                if any(reasoner.touches_schema(q) for q in sides[0] + sides[1]):
+                    compiled = reasoner.compile(self.store, self._dataset(graph, False), self.settings.reasoning)
+                    rules = compiled[0] if compiled[1] == self._compiled[graph][1] else None
+                if rules is not None:
+                    change = self._focused(graph, rules, sides[0], sides[1])
+            if change is None:
+                result.full_recompute.append(graph)
+                change = self._full(graph)
+            removed.extend(change[0])
+            added.extend(change[1])
+        return removed, added
+
+    def _dataset(self, graph: str, with_derived: bool) -> list[ox.NamedNode]:
+        graphs = [ox.NamedNode(g) for g in self.settings.schema_graphs] + [ox.NamedNode(graph)]
+        if with_derived:
+            graphs.append(ox.NamedNode(self.derived_graph_of(graph)))
+        return graphs
+
+    def _has(self, node, graph: ox.NamedNode, as_object: bool = False) -> bool:
+        pattern = (None, None, node, graph) if as_object else (node, None, None, graph)
+        return next(iter(self.store.quads_for_pattern(*pattern)), None) is not None
+
+    def _own_term_of_schema(self, node) -> bool:
+        return any(self._has(node, ox.NamedNode(g)) for g in self.settings.schema_graphs)
+
+    def _member(self, node, data: ox.NamedNode) -> bool:
+        """Whether a derived graph holds statements about `node`: a subject of its data graph, or a
+        node the data graph only points at that the schema graphs say nothing about. What the schema
+        says about its own terms is not repeated in every derived graph."""
+        if isinstance(node, ox.Literal):
+            return False
+        return self._has(node, data) or (self._has(node, data, as_object=True) and not self._own_term_of_schema(node))
+
+    def _readers(self, graph: str, rules: list[Rule], quads: Iterable[ox.Quad], stated: bool) -> Optional[set[str]]:
+        """The subjects whose derivation reads one of `quads`, or None when they cannot be named."""
+        dataset = self._dataset(graph, with_derived=True)
+        data = ox.NamedNode(graph)
+        quads = list(quads)
+        foci: set[str] = set()
+        if stated:
+            for quad in quads:
+                if not isinstance(quad.subject, ox.NamedNode):
+                    return None  # a blank node cannot be named in a query
+                foci.add(quad.subject.value)
+                # A node the graph only points at comes and goes with the statements that point at it.
+                if not isinstance(quad.object, ox.Literal) and not self._has(quad.object, data) \
+                        and not self._own_term_of_schema(quad.object):
+                    if not isinstance(quad.object, ox.NamedNode):
+                        return None
+                    foci.add(quad.object.value)
+        for rule in rules:
+            seeds: set = set()  # the terms a focus may reach along the rule's path
+            for quad in quads:
+                predicate = quad.predicate.value
+                if rule.needs is not None and predicate not in rule.needs:
+                    continue
+                if predicate in rule.inverse:
+                    if isinstance(quad.object, ox.BlankNode):
+                        return None
+                    if isinstance(quad.object, ox.NamedNode) and self._member(quad.object, data):
+                        foci.add(quad.object.value)
+                    seeds.add(quad.object)  # a path may pass through a literal too
+                if rule.reach and rule.reads_there(predicate):
+                    seeds.add(quad.subject)
+            if not rule.reach:
+                continue
+            seed_list = sorted(str(term) for term in seeds)
+            for start in range(0, len(seed_list), 200):
+                values = " ".join(seed_list[start:start + 200])
+                query = f"SELECT DISTINCT ?focus WHERE {{ VALUES ?changed {{ {values} }} ?focus {rule.reach} ?changed }}"
+                for row in self.store.query(query, default_graph=dataset):
+                    if not isinstance(row["focus"], ox.NamedNode):
+                        return None
+                    foci.add(row["focus"].value)
+                if len(foci) > self.settings.focus_limit:
+                    return None
+        return foci
+
+    def _circle(self, graph: str, rules: list[Rule], members: set[str]) -> Optional[set[str]]:
+        """The nodes that read `members` and are read by them: after a removal they are derived together,
+        so that none of them keeps a statement that only the others' old statements gave. None when
+        they cannot be named or are too many.
+
+        A node reads another along a rule's `reach`, or through one statement that points at it over
+        an `inverse` predicate. That one statement can only hold up something old when it is itself
+        derived, so those steps are followed in the derived graph only."""
+        reach = sorted({f"({rule.reach})" for rule in rules if rule.reach})
+        inverse = sorted({predicate for rule in rules for predicate in rule.inverse})
+        if not members or not (reach or inverse):
+            return set()
+        steps = []
+        if reach:
+            steps.append((f"?node ({'|'.join(reach)}) ?next", self._dataset(graph, with_derived=True)))
+        if inverse:
+            steps.append((f"?next ?p ?node . FILTER(?p IN ({', '.join(f'<{p}>' for p in inverse)}))",
+                          [ox.NamedNode(self.derived_graph_of(graph))]))
+        start = {ox.NamedNode(iri) for iri in members}
+        seen, frontier = set(start), set(start)
+        readers: dict = {}  # node -> the nodes that read it
+        while frontier:
+            found = set()
+            ordered = sorted(str(term) for term in frontier)  # a path may pass through a literal
+            for pattern, dataset in steps:
+                for at in range(0, len(ordered), 200):
+                    query = f"SELECT DISTINCT ?node ?next WHERE {{ VALUES ?node {{ {' '.join(ordered[at:at + 200])} }} {pattern} }}"
+                    for row in self.store.query(query, default_graph=dataset):
+                        if isinstance(row["next"], ox.BlankNode):
+                            return None
+                        readers.setdefault(row["next"], set()).add(row["node"])
+                        if row["next"] not in seen:
+                            found.add(row["next"])
+            seen |= found
+            if len(seen) > self.settings.focus_limit:
+                return None
+            frontier = found
+        back, todo = set(start), list(start)  # of what the members read: what reads a member in turn
+        while todo:
+            for node in readers.get(todo.pop(), ()):
+                if node not in back:
+                    back.add(node)
+                    todo.append(node)
+        data = ox.NamedNode(graph)
+        return {term.value for term in back if isinstance(term, ox.NamedNode) and self._member(term, data)}
+
+    def _focused(self, graph: str, rules: list[Rule], gone: list[ox.Quad], came: list[ox.Quad]):
+        """Derives again for the subjects a change touches. Returns (removed, added), or None when the
+        whole graph has to be derived (nothing is changed then)."""
+        derived = ox.NamedNode(self.derived_graph_of(graph))
+
+        def look(fn):
+            # The statements just removed are put back while we look for who read them.
+            self.store.extend(gone)
+            try:
+                return fn()
+            finally:
+                for quad in gone:
+                    self.store.remove(quad)
+
+        foci: set[str] = set()
+        before: set[ox.Quad] = set()  # what the foci had derived when the write came
+        now: set[ox.Quad] = set()  # what they have derived at this point
+        fresh = look(lambda: self._readers(graph, rules, gone + came, stated=True))
+        while True:
+            if fresh is not None and gone:
+                circle = look(lambda: self._circle(graph, rules, fresh))
+                fresh = None if circle is None else fresh | circle
+            if fresh is None or len(foci | fresh) > self.settings.focus_limit:
+                for quad in now:
+                    self.store.remove(quad)
+                self.store.extend(before)
+                return None
+            for iri in fresh - foci:
+                before.update(self.store.quads_for_pattern(ox.NamedNode(iri), None, None, derived))
+            foci |= fresh
+            for quad in before | now:
+                self.store.remove(quad)
+            now = self._fixpoint(graph, rules, sorted(foci))
+            fresh = look(lambda: self._readers(graph, rules, before ^ now, stated=False))
+            if fresh is not None:
+                fresh -= foci
+                if not fresh:
+                    return list(before - now), list(now - before)
+
+    def _full(self, graph: str) -> tuple[list[ox.Quad], list[ox.Quad]]:
+        """Derives the whole graph again, with its rules read again from the schema."""
+        derived = ox.NamedNode(self.derived_graph_of(graph))
+        self._compiled[graph] = reasoner.compile(self.store, self._dataset(graph, False), self.settings.reasoning)
+        old = set(self.store.quads_for_pattern(None, None, None, derived))
+        self.store.remove_graph(derived)
+        new = self._fixpoint(graph, self._compiled[graph][0], None)
+        return list(old - new), list(new - old)
+
+    def _fixpoint(self, graph: str, rules: list[Rule], foci: Optional[list[str]]) -> set[ox.Quad]:
+        """Runs the rules for `foci` (None: every subject) until nothing new comes; the derived
+        statements of those subjects must be gone when it starts. Returns what it wrote."""
+        derived = ox.NamedNode(self.derived_graph_of(graph))
+        dataset = self._dataset(graph, with_derived=True)
+        chunks: list[Optional[list[str]]] = [None] if foci is None else [foci[i:i + 200] for i in range(0, len(foci), 200)]
+        data = ox.NamedNode(graph)
+        known: dict = {}
+
+        def in_graph(subject) -> bool:
+            if subject not in known:
+                known[subject] = self._member(subject, data)
+            return known[subject]
+
+        stated_in = [data] + [ox.NamedNode(g) for g in self.settings.schema_graphs]
+
+        def keep(t: ox.Triple) -> bool:
+            # A statement that is already stated is not written a second time: a query that reads
+            # the graphs together would count it twice.
+            return in_graph(t.subject) and not any(ox.Quad(t.subject, t.predicate, t.object, g) in self.store for g in stated_in)
+
+        new: set[ox.Quad] = set()
+        tick = 0
+        written: dict[str, int] = {}  # predicate -> the tick at which a statement with it was last written
+        ran: dict[str, int] = {}
+        while True:
+            idle = True
+            for rule in rules:
+                last = ran.get(rule.name)
+                if last is not None:
+                    if rule.needs is None:
+                        if not any(at > last for at in written.values()):
+                            continue
+                    elif not any(written.get(p, 0) > last for p in rule.needs):
+                        continue
+                idle = False
+                tick += 1
+                ran[rule.name] = tick
+                for chunk in chunks:
+                    quads = {ox.Quad(t.subject, t.predicate, t.object, derived)
+                             for t in self.store.query(rule.query(chunk), default_graph=dataset) if keep(t)}
+                    quads -= new
+                    if quads:
+                        self.store.extend(quads)
+                        new |= quads
+                        for predicate in {q.predicate.value for q in quads}:
+                            written[predicate] = tick + 1
+                if any(at == tick + 1 for at in written.values()):
+                    tick += 1
+            if idle:
+                return new
+
+    def _digest(self) -> str:
+        """Changes when what is derived may change: the rules, the schema graphs, the inferred graphs."""
+        settings = self.settings
+        return json.dumps([settings.reasoning.digest(), sorted(settings.schema_graphs),
+                           sorted([i.graph_prefix, i.derived_suffix] for i in settings.inference)])
+
+    def _rederive_everything(self, earlier: Iterable[Inference] = ()) -> None:
+        # Derived graphs of data graphs that are gone, or written under other rules or under the
+        # `earlier` configuration, go too.
+        every = list(self.settings.inference) + list(earlier)
+        for name in list(self.store.named_graphs()):
+            if isinstance(name, ox.NamedNode) and any(
+                    name.value.startswith(i.graph_prefix) and name.value.endswith(i.derived_suffix) for i in every):
+                self.store.remove_graph(name)
+        for graph in self._inferred_data_graphs():
+            self._full(graph)
+
+    def verify(self) -> dict:
+        """Derives every graph from nothing and compares: {graph: [missing, surplus]}."""
+        with self._write_lock:
+            report = {}
+            for graph in self._inferred_data_graphs():
+                derived = ox.NamedNode(self.derived_graph_of(graph))
+                have = set(self.store.quads_for_pattern(None, None, None, derived))
+                try:
+                    gone, new = self._full(graph)
+                    report[graph] = [len(new), len(gone)]
+                finally:
+                    # Put back exactly what was there, so that verifying changes nothing.
+                    want = set(self.store.quads_for_pattern(None, None, None, derived))
+                    for quad in want - have:
+                        self.store.remove(quad)
+                    self.store.extend(have - want)
+            return report

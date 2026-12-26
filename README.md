@@ -1,3 +1,9 @@
+> **Sirdarstore.** This repository is an extension of [Oxigraph](https://github.com/oxigraph/oxigraph),
+> used under the Apache License, Version 2.0. It adds [Sirdarstore](sirdarstore/README.md), a Python
+> package on top of `pyoxigraph` with RDFS and OWL 2 RL reasoning kept in a derived graph per data
+> graph. Everything outside the `sirdarstore/` folder is Oxigraph's, unchanged, with its full history;
+> Oxigraph's own README follows.
+
 # Oxigraph
 
 [![Latest Version](https://img.shields.io/crates/v/oxigraph.svg)](https://crates.io/crates/oxigraph)

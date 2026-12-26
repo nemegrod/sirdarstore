@@ -31,10 +31,10 @@ class UpdateRefused(ValueError):
 
 
 _TOKEN = re.compile(
-    r'''(?P<comment>\#[^\n]*)
+    r'''(?P<comment>\#[^\n\r]*)
       |(?P<string>"""(?:[^"\\]|\\.|"(?!""))*"""|\'\'\'(?:[^'\\]|\\.|'(?!''))*\'\'\'
-                 |"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')
-      |(?P<iri><[^<>"{}|^`\\\s]*>)
+                 |"(?:[^"\\\n\r]|\\.)*"|'(?:[^'\\\n\r]|\\.)*')
+      |(?P<iri><(?:[^<>"{}|^`\\\x00-\x20]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>)
       |(?P<brace>[{}])
       |(?P<semi>;)
       |(?P<word>[A-Za-z_?$][\w\-]*(?::(?:[\w\-.%]|\\.)*)?|:(?:[\w\-.%]|\\.)*)
@@ -52,9 +52,23 @@ class Token:
     end: int
 
 
+# The word SERVICE followed by what a service call starts with, wherever it stands in the text.
+_SERVICE_ANYWHERE = re.compile(r"(?<![\w:?$.\-<#/])service(?:\s+silent)?\s*(?:<|\?|\$|[\w\-.]*:)", re.IGNORECASE)
+
+
 def uses_service(text: str) -> bool:
-    """Whether a query or a WHERE names the keyword SERVICE (a check on the text)."""
-    return any(tok.kind == "word" and tok.text.upper() == "SERVICE" for tok in tokens(text))
+    """Whether a query or a WHERE may call another server with SERVICE. A check on the text, made
+    twice: on the tokens, and on the text as it stands, so that text hidden from one reading (in
+    what looks like a comment or a string) is still seen by the other. The second reading also
+    refuses a string or a comment that holds what looks like a service call."""
+    if any(tok.kind == "word" and tok.text.upper() == "SERVICE" for tok in tokens(text)):
+        return True
+    return bool(_SERVICE_ANYWHERE.search(text))
+
+
+def names_dataset(text: str) -> bool:
+    """Whether a query names its own dataset with FROM."""
+    return any(tok.kind == "word" and tok.text.upper() == "FROM" for tok in tokens(text))
 
 
 def _closed(text: str) -> str:

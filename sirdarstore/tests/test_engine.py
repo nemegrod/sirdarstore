@@ -329,3 +329,75 @@ def test_a_reader_never_sees_a_derived_graph_half_built():
         stop.set()
         reader.join()
     assert seen == {3000}
+
+
+def test_a_write_that_removes_and_adds_follows_the_removal_first():
+    # The added statement closes a circle through what it gives: the removal must not be held up by it.
+    engine = make()
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{SCHEMA}> {{
+        ex:p owl:propertyChainAxiom ( ex:q ex:r ) . ex:r owl:propertyChainAxiom ( ex:u ex:p ) .
+        ex:q0 rdfs:subPropertyOf ex:q }} }}""")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:F ex:q ex:N0 . ex:N0 ex:r ex:O . ex:X ex:u ex:F }} }}")
+    assert count(engine, "ex:F ex:p ex:O", [NORTH + "/inferred"]) == 1
+    result = engine.update(PRE + f"""DELETE DATA {{ GRAPH <{NORTH}> {{ ex:N0 ex:r ex:O }} }} ;
+        INSERT DATA {{ GRAPH <{NORTH}> {{ ex:F ex:q0 ex:X }} }}""")
+    assert result.full_recompute == []
+    assert count(engine, "?s ?p ex:O", [NORTH + "/inferred"]) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_an_axiom_that_is_itself_derived_is_followed():
+    engine = make()
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{SCHEMA}> {{
+        ex:Mutual rdfs:subClassOf owl:SymmetricProperty . ex:knows a ex:Mutual . ex:near a owl:SymmetricProperty }} }}""")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:x ex:other ex:y }} }}")
+    result = engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:a ex:knows ex:b }} }}")
+    assert result.full_recompute == []
+    assert count(engine, "ex:b ex:knows ex:a", [NORTH + "/inferred"]) == 1
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_blank_nodes_keep_their_names_over_a_restart(tmp_path):
+    engine = make(tmp_path)
+    engine.update(f"INSERT DATA {{ GRAPH <{NORTH}> {{ <urn:s> <urn:p> [ <urn:name> 'first' ] , [ <urn:name> 'second' ] }} }}")
+    engine.checkpoint()
+    engine.update(f"DELETE {{ GRAPH <{NORTH}> {{ <urn:s> <urn:p> ?n . ?n <urn:name> 'first' }} }} "
+                  f"WHERE {{ GRAPH <{NORTH}> {{ ?n <urn:name> 'first' }} }}")
+    before = sorted(str(q) for q in engine.graph_quads(NORTH))
+    engine.close()
+    again = make(tmp_path)  # the snapshot holds both nodes, the journal takes one of them away by its name
+    assert sorted(str(q) for q in again.graph_quads(NORTH)) == before and len(before) == 2
+    again.close()
+
+
+def test_a_reader_never_sees_a_write_half_applied():
+    import threading
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit }} }}")
+    orders = " . ".join(f"ex:o{n} a ex:Apples" for n in range(1500))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
+    notes = " . ".join(f"ex:o{n} ex:note 'n'" for n in range(1200))
+    seen, graphs, stop = set(), set(), threading.Event()
+
+    def read() -> None:
+        import json
+        import pyoxigraph as ox
+        formats = {"solutions": ("json", ox.QueryResultsFormat.JSON), "triples": ("nt", ox.RdfFormat.N_TRIPLES)}
+        while not stop.is_set():
+            # the derived types, which these writes do not change, and the notes: all of them or none
+            seen.add((count(engine, "?order a ex:Fruit", [NORTH + "/inferred"]), count(engine, "?order ex:note ?n", [NORTH])))
+            _, body = engine.query("SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }", [], [], formats)
+            graphs.update(row["g"]["value"] for row in json.loads(body)["results"]["bindings"])
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+        for _ in range(2):
+            assert engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {notes} }} }}").full_recompute == []
+            assert engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ {notes} }} }}").full_recompute == []
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Pears rdfs:subClassOf ex:Fruit }} }}")  # a whole derivation
+    finally:
+        stop.set()
+        reader.join()
+    assert seen <= {(1500, 0), (1500, 1200)}
+    assert not any(name.endswith("/building") for name in graphs)

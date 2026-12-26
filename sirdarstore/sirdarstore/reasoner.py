@@ -26,11 +26,12 @@ exception: a restriction is not read as a sub class of another restriction on
 a wider class or property (scm-svf1/2, scm-avf1/2), so a member of "some owns
 Dog" is not concluded to be a member of "some owns Animal".
 
-Also not done: an axiom that is itself derived is not acted on (a property
-typed transitive through a sub class of owl:TransitiveProperty).
+An axiom that is itself derived is acted on: `compile` is given the derived
+graph too, and the engine reads the rules again when a derived statement is
+an axiom.
 
 A rule is a SPARQL CONSTRUCT whose template has `?focus` as its only subject.
-`compile` reads the schema (the schema graphs and the data graph) and gives
+`compile` reads the schema (the schema graphs, the data graph and what is derived) and gives
 each rule what the engine needs to follow a write:
 
 needs    the predicates the rule reads (None: any).
@@ -273,7 +274,7 @@ def _build(name: str, s: _Schema) -> list[Rule]:
     members = f"{RE}*/{FI}"
     if name == "cls-int1":
         both = _owl("intersectionOf")
-        rows = s.rows("?c ?m", f"?c {both}/{members} ?m")
+        rows = s.rows("?c ?l ?m", f"?c {both} ?l . ?l {members} ?m")
         return [Rule(name, f"?focus {T} ?c",
                      f"?c {both} ?l . ?l {FI} ?m1 . ?focus {T} ?m1 . "
                      f"FILTER NOT EXISTS {{ ?l {members} ?m . FILTER NOT EXISTS {{ ?focus {T} ?m }} }}",

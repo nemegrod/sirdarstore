@@ -16,12 +16,14 @@ reads them; a write to a schema graph, a change of what the rules read from
 the schema, a blank node in the change or too many subjects derive the whole
 graph again.
 
-Reads do not wait for writes. A read that runs while a write is applied may
-see the written statements a moment before what follows from them. A whole
-graph is derived again in a graph beside the derived graph, and what differs
-is then written in one step, so a reader sees the old derived graph or the new
-one and nothing in between (statements with blank nodes are written one by
-one).
+Reads. A query reads the store as it was when it was started, and it is
+started when no write is half applied (gate.py): a read sees a write whole,
+its statements with what follows from them. The exception is a write that
+makes a whole graph be derived again. That is built in a graph beside the
+derived graph, which takes time, so reads go on meanwhile and see the written
+statements before what follows from them; what differs is then written in one
+step, so a reader sees the old derived graph or the new one and nothing in
+between.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ import pyoxigraph as ox
 
 from . import update as upd
 from . import reasoner
+from .gate import Gate
 from .reasoner import Reasoning, Rule
 
 logger = logging.getLogger("sirdarstore")
@@ -105,6 +108,11 @@ def _graph_iri(quad: ox.Quad) -> Optional[str]:
 class Engine:
     def __init__(self, settings: Settings):
         self.settings = settings
+        for inf in settings.inference:
+            if not inf.derived_suffix or inf.derived_suffix.endswith(BUILDING):
+                raise StoreError(f"A derived suffix must not be empty or end with {BUILDING}.")
+        if settings.schema_derived_graph in settings.schema_graphs or settings.schema_derived_graph.endswith(BUILDING):
+            raise StoreError("The schema's derived graph must be a graph of its own.")
         self._compiled: dict[str, tuple[list[Rule], str]] = {}  # the rules of each data graph
         self.store = ox.Store()
         self.seq = 0
@@ -116,6 +124,9 @@ class Engine:
         self._next_query = 0
         self.broken: Optional[str] = None
         self._dirty: set[str] = set()
+        self._gate = Gate()  # closed while a write is half applied: no read is started then
+        self._hold = False  # a write is being taken back: the gate stays closed until it is done
+        self._building: Optional[ox.NamedNode] = None  # the graph a whole derivation is being built in
 
     # ---- graphs ---------------------------------------------------------
 
@@ -165,7 +176,8 @@ class Engine:
         meta = {"seq": 0, "rules": None}
         if (directory / META).exists():
             meta = json.loads((directory / META).read_text())
-            self.store.load(path=str(directory / SNAPSHOT), format=ox.RdfFormat.N_QUADS)
+            # Not Store.load: it gives blank nodes new labels, and the journal names them by the old ones.
+            self.store.bulk_extend(ox.parse(path=str(directory / SNAPSHOT), format=ox.RdfFormat.N_QUADS))
         self.seq = meta["seq"]
         replayed = self._replay(directory / JOURNAL)
         self._journal_fd = os.open(directory / JOURNAL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -180,7 +192,7 @@ class Engine:
                 self._checkpoint()
         else:
             for graph in self._inferred_data_graphs():
-                self._compiled[graph] = reasoner.compile(self.store, self._stated(graph), self.settings.reasoning)
+                self._compiled[graph] = reasoner.compile(self.store, self._dataset(graph), self.settings.reasoning)
             if replayed:
                 with self._write_lock:
                     self._checkpoint()
@@ -281,13 +293,23 @@ class Engine:
         and 'triples' to (content type, pyoxigraph format)."""
         if not self.settings.allow_service and upd.uses_service(text):
             raise upd.UpdateRefused("SERVICE is switched off in this store.")
-        with self._timed():
+        own_dataset = bool(default_graphs or named_graphs) or upd.names_dataset(text)
+
+        def start():
             options: dict = {}
             if default_graphs:
                 options["default_graph"] = [ox.NamedNode(g) for g in default_graphs]
             if named_graphs:
                 options["named_graphs"] = [ox.NamedNode(g) for g in named_graphs]
-            result = self.store.query(text, **options)
+            building = self._building
+            if building is not None and not own_dataset:
+                # A query over every graph is not shown the graph a derivation is being built in.
+                options["named_graphs"] = [g for g in self.store.named_graphs() if g != building]
+            with self._timed():
+                return self.store.query(text, **options)
+
+        result = self._gate.read(start)  # the query reads the store as it was at this moment
+        with self._timed():
             kind = "triples" if isinstance(result, ox.QueryTriples) else "solutions"
             content_type, fmt = formats[kind]
             return content_type, result.serialize(format=fmt)
@@ -310,8 +332,12 @@ class Engine:
             return time.monotonic() - min(self._running.values()) if self._running else 0.0
 
     def graph_quads(self, graph: Optional[str]) -> list[ox.Quad]:
+        """The statements of a graph, for a reader."""
+        return list(self._gate.read(lambda: self._quads(graph)))
+
+    def _quads(self, graph: Optional[str]):
         name = ox.NamedNode(graph) if graph is not None else ox.DefaultGraph()
-        return list(self.store.quads_for_pattern(None, None, None, name))
+        return self.store.quads_for_pattern(None, None, None, name)
 
     # ---- writes ---------------------------------------------------------
 
@@ -326,7 +352,7 @@ class Engine:
                 if step.kind == "data":
                     yield upd.data_quads(step.prologue, step.delete, fresh), upd.data_quads(step.prologue, step.insert, fresh)
                 elif step.kind == "clear":
-                    yield self.graph_quads(step.clear_graph), []
+                    yield list(self._quads(step.clear_graph)), []
                 else:
                     with self._timed():
                         pair = upd.template_quads(self.store, step, step.delete), upd.template_quads(self.store, step, step.insert)
@@ -357,12 +383,13 @@ class Engine:
             try:
                 for removed, added in changes:
                     if removed is None:
-                        removed = self.graph_quads(replace or None)
+                        removed = list(self._quads(replace or None))
                     for quad in list(removed) + list(added):
                         if self.is_derived(_graph_iri(quad)):
                             raise WriteRefused(f"The graph {_graph_iri(quad)} holds derived statements and is not written to.")
                         if not isinstance(quad.object, (ox.NamedNode, ox.BlankNode, ox.Literal)):
                             raise WriteRefused("A triple term as the object of a statement is not supported.")
+                    self._gate.close()  # from here to the end of the write no read is started
                     keep = set(added)
                     for quad in dict.fromkeys(removed):
                         if quad in keep or quad not in self.store:
@@ -381,21 +408,23 @@ class Engine:
                             net_added[quad] = None
                 result = WriteResult(removed=len(net_removed), added=len(net_added))
                 derived_removed, derived_added = self._follow(list(net_removed), list(net_added), result)
+                dirty, self._dirty = self._dirty, set()
+                if net_removed or net_added or derived_removed or derived_added:
+                    self._dirty = dirty
+                    self._append(list(net_removed) + derived_removed, list(net_added) + derived_added)
+                    self._dirty = set()
             except BaseException:
+                self._hold = True
+                self._gate.close()
                 self._undo(net_removed, net_added)
                 self._repair()
                 raise
             finally:
-                dirty, self._dirty = self._dirty, set()
+                self._dirty = set()
+                self._hold = False
+                self._gate.open()
             if not (net_removed or net_added or derived_removed or derived_added):
                 return result
-            try:
-                self._append(list(net_removed) + derived_removed, list(net_added) + derived_added)
-            except StoreError:
-                self._undo(net_removed, net_added)
-                self._dirty = dirty
-                self._repair()
-                raise
             result.seq = self.seq
             result.derived_removed, result.derived_added = len(derived_removed), len(derived_added)
             if self._journal_fd is not None and os.fstat(self._journal_fd).st_size > self.settings.checkpoint_bytes:
@@ -452,8 +481,10 @@ class Engine:
             if sides is not None and graph in self._compiled:
                 rules = self._compiled[graph][0]
                 if any(reasoner.touches_schema(q) for q in sides[0] + sides[1]):
-                    compiled = reasoner.compile(self.store, self._stated(graph), self.settings.reasoning)
-                    rules = compiled[0] if compiled[1] == self._compiled[graph][1] else None
+                    # An axiom in the data graph: followed only when the rules stay as they are and the
+                    # write does not also take statements away.
+                    compiled = reasoner.compile(self.store, self._dataset(graph), self.settings.reasoning)
+                    rules = compiled[0] if compiled[1] == self._compiled[graph][1] and not (sides[0] and sides[1]) else None
                 if rules is not None:
                     change = self._focused(graph, rules, sides[0], sides[1])
             if change is None:
@@ -463,19 +494,17 @@ class Engine:
             added.extend(change[1])
         return removed, added
 
-    def _stated(self, graph: str) -> list[ox.NamedNode]:
-        """The graphs that state what `graph` (a data graph, or SCHEMA) is derived from."""
-        return [ox.NamedNode(g) for g in self.settings.schema_graphs] + ([ox.NamedNode(graph)] if graph else [])
-
     def _target(self, graph: str) -> ox.NamedNode:
         return ox.NamedNode(self.derived_graph_of(graph) if graph else self.schema_derived_graph())
 
     def _known(self, graph: str) -> list[ox.NamedNode]:
         """The graphs a derivation of `graph` reads besides its own derived graph. A statement that
         one of them holds is not written into the derived graph."""
-        graphs = self._stated(graph)
-        if graph and self.schema_derived_graph():
-            graphs.insert(len(graphs) - 1, ox.NamedNode(self.schema_derived_graph()))
+        graphs = [ox.NamedNode(g) for g in self.settings.schema_graphs]
+        if graph:
+            if self.schema_derived_graph():
+                graphs.append(ox.NamedNode(self.schema_derived_graph()))
+            graphs.append(ox.NamedNode(graph))
         return graphs
 
     def _dataset(self, graph: str) -> list[ox.NamedNode]:
@@ -567,6 +596,48 @@ class Engine:
     def _focused(self, graph: str, rules: list[Rule], gone: list[ox.Quad], came: list[ox.Quad]):
         """Derives again for the subjects a change touches. Returns (removed, added), or None when the
         whole graph has to be derived (nothing is changed then)."""
+        if not (gone and came):
+            change = self._focused_one(graph, rules, gone, came)
+        else:
+            # First the removals, with the additions not yet there: what an addition gives must not
+            # hold up a statement that the removal takes away. Then the additions.
+            for quad in came:
+                self.store.remove(quad)
+            try:
+                first = self._focused_one(graph, rules, gone, [])
+            finally:
+                self.store.extend(came)
+            if first is None:
+                return None
+            second = self._focused_one(graph, rules, [], came)
+            if second is None:
+                for quad in first[1]:
+                    self.store.remove(quad)
+                self.store.extend(first[0])
+                return None
+            removed, added = dict.fromkeys(first[0]), dict.fromkeys(first[1])
+            for quad in second[0]:
+                if quad in added:
+                    del added[quad]
+                else:
+                    removed[quad] = None
+            for quad in second[1]:
+                if quad in removed:
+                    del removed[quad]
+                else:
+                    added[quad] = None
+            change = list(removed), list(added)
+        if change is not None and any(reasoner.touches_schema(q) for q in change[0] + change[1]):
+            # What was derived is itself an axiom: the rules are read again, and if they changed
+            # the whole graph is derived.
+            if reasoner.compile(self.store, self._dataset(graph), self.settings.reasoning)[1] != self._compiled[graph][1]:
+                for quad in change[1]:
+                    self.store.remove(quad)
+                self.store.extend(change[0])
+                return None
+        return change
+
+    def _focused_one(self, graph: str, rules: list[Rule], gone: list[ox.Quad], came: list[ox.Quad]):
         derived = self._target(graph)
 
         def look(fn):
@@ -609,12 +680,27 @@ class Engine:
         should hold); the derived graph itself is not touched."""
         target = self._target(graph)
         building = ox.NamedNode(target.value + BUILDING)
-        self._compiled[graph] = reasoner.compile(self.store, self._stated(graph), self.settings.reasoning)
-        self.store.remove_graph(building)
+        known = self._known(graph)
+        compiled = reasoner.compile(self.store, known, self.settings.reasoning)
+        # Building takes time and changes nothing a reader names, so reads go on meanwhile. They see
+        # the statements of this write before what follows from them.
+        self._gate.close()
+        self._building = building
+        if not self._hold:
+            self._gate.open()
         try:
-            built = self._fixpoint(graph, self._compiled[graph][0], None, into=building)
+            for _ in range(20):
+                self.store.remove_graph(building)
+                built = self._fixpoint(graph, compiled[0], None, into=building)
+                # What was derived may itself hold axioms: the rules are read again with it, until they stay.
+                again = reasoner.compile(self.store, known + [building], self.settings.reasoning)
+                if again[1] == compiled[1]:
+                    break
+                compiled = again
         finally:
             self.store.remove_graph(building)
+            self._building = None
+        self._compiled[graph] = compiled
         old = set(self.store.quads_for_pattern(None, None, None, target))
         return old, {ox.Quad(q.subject, q.predicate, q.object, target) for q in built}
 
@@ -626,22 +712,29 @@ class Engine:
         return gone, came
 
     def _swap(self, gone: list[ox.Quad], came: list[ox.Quad]) -> None:
-        """Takes `gone` out and puts `came` in, in one step that no reader sees half done."""
-        if not gone:
-            self.store.extend(came)
-            return
-        if any(isinstance(term, ox.BlankNode) for quad in gone + came for term in (quad.subject, quad.object)):
-            for quad in gone:  # a blank node cannot be named in an update: one by one
-                self.store.remove(quad)
-            self.store.extend(came)
-            return
-        graph = gone[0].graph_name
+        """Takes `gone` out and puts `came` in. No reader sees it half done: it is one step for the
+        store, and the gate is closed where it is not (a blank node)."""
+        was_closed = self._gate.closed
+        self._gate.close()
+        try:
+            if not gone:
+                self.store.extend(came)
+            elif any(isinstance(term, ox.BlankNode) for quad in gone + came for term in (quad.subject, quad.object)):
+                for quad in gone:  # a blank node cannot be named in an update: one by one
+                    self.store.remove(quad)
+                self.store.extend(came)
+            else:
+                graph = gone[0].graph_name
 
-        def data(quads: list[ox.Quad]) -> str:
-            triples = ox.serialize((ox.Triple(q.subject, q.predicate, q.object) for q in quads), format=ox.RdfFormat.N_TRIPLES)
-            return f"{{ GRAPH {graph} {{ {triples.decode('utf-8')} }} }}"
+                def data(quads: list[ox.Quad]) -> str:
+                    triples = ox.serialize((ox.Triple(q.subject, q.predicate, q.object) for q in quads),
+                                           format=ox.RdfFormat.N_TRIPLES)
+                    return f"{{ GRAPH {graph} {{ {triples.decode('utf-8')} }} }}"
 
-        self.store.update(f"DELETE DATA {data(gone)}" + (f" ; INSERT DATA {data(came)}" if came else ""))
+                self.store.update(f"DELETE DATA {data(gone)}" + (f" ; INSERT DATA {data(came)}" if came else ""))
+        finally:
+            if not was_closed:
+                self._gate.open()
 
     def _fixpoint(self, graph: str, rules: list[Rule], foci: Optional[list[str]],
                   into: Optional[ox.NamedNode] = None) -> set[ox.Quad]:
@@ -694,7 +787,7 @@ class Engine:
         """Changes when what is derived may change: the rules, the schema graphs, the inferred graphs."""
         settings = self.settings
         return json.dumps([settings.reasoning.digest(), sorted(settings.schema_graphs), self.schema_derived_graph(),
-                           sorted([i.graph_prefix, i.derived_suffix] for i in settings.inference), "2"])
+                           [[i.graph_prefix, i.derived_suffix] for i in settings.inference], "3"])
 
     def _rederive_everything(self, earlier: Iterable[Inference] = (), earlier_schema: Optional[str] = None) -> None:
         # Derived graphs of data graphs that are gone, or written under other rules or under the
@@ -703,6 +796,8 @@ class Engine:
         for name in list(self.store.named_graphs()):
             if isinstance(name, ox.NamedNode) and (name.value in (earlier_schema, self.schema_derived_graph()) or any(
                     name.value.startswith(i.graph_prefix) and name.value.endswith(i.derived_suffix) for i in every)):
+                logger.warning("the graph %s is a derived graph under this configuration: its %d statements are replaced",
+                               name.value, sum(1 for _ in self.store.quads_for_pattern(None, None, None, name)))
                 self.store.remove_graph(name)
         if self.schema_derived_graph():
             self._full(SCHEMA)

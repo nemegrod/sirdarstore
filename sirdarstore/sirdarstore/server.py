@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import socket
 import logging
 import os
 import threading
@@ -135,11 +136,14 @@ class Handler(BaseHTTPRequestHandler):
         connection to be taken for the next request. False when the request was answered."""
         self._payload = b""
         refuse = None
+        lengths = self.headers.get_all("Content-Length") or []
         if self.headers.get("Transfer-Encoding"):
             refuse = (411, "Send the body with Content-Length; chunked bodies are not read.")
+        elif len(lengths) > 1:
+            refuse = (400, "The request has more than one Content-Length.")
         else:
             try:
-                length = int(self.headers.get("Content-Length") or 0)
+                length = int(lengths[0]) if lengths and lengths[0].strip().isdigit() else (-1 if lengths else 0)
             except ValueError:
                 length = -1
             if length < 0:
@@ -151,6 +155,10 @@ class Handler(BaseHTTPRequestHandler):
             self._error(*refuse)
             return False
         self._payload = self.rfile.read(length) if length else b""
+        if len(self._payload) != length:  # the caller stopped sending: nothing of it is acted on
+            self.close_connection = True
+            self._error(400, "The request body is shorter than its Content-Length.")
+            return False
         return True
 
     def _body(self) -> bytes:
@@ -164,6 +172,7 @@ class Handler(BaseHTTPRequestHandler):
         # The header arrives decoded as Latin-1; its bytes are compared with the key's.
         if given.startswith("Bearer ") and hmac.compare_digest(given[7:].encode("latin-1", "replace"), key.encode("utf-8")):
             return True
+        self.close_connection = True  # the body was not read: nothing more is taken from this connection
         self._error(401, "A service key is required.")
         return False
 
@@ -171,6 +180,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         path = parsed.path.rstrip("/") or "/"
+        # The key is asked for before the body is read: a caller without it sends nothing that is kept.
+        if not (path == "/health" and self.command == "GET") and not self._authorised():
+            return None
         if not self._read_body():
             return None
         try:
@@ -180,8 +192,6 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "broken" if engine.broken else "ok", "seq": engine.seq, "quads": len(engine.store),
                     "abandoned_queries": self.service.abandoned,
                     "oldest_query_s": round(engine.oldest_query_seconds(), 1)})
-            if not self._authorised():
-                return None
             if path == "/query" and self.command in ("GET", "POST"):
                 return self._query(params)
             if path == "/update" and self.command == "POST":
@@ -295,6 +305,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(service: Service, host: str, port: int) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"service": service})
-    server = ThreadingHTTPServer((host, port), handler)
+    host = host.strip("[]")
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    server = type("Server", (ThreadingHTTPServer,), {"address_family": family})((host, port), handler)
     server.daemon_threads = True
     return server

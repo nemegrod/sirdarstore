@@ -53,8 +53,10 @@ from .server import EXIT_WATCHDOG, Service, make_server
 def load_config(path: Path) -> dict:
     doc = tomllib.loads(path.read_text(encoding="utf-8"))
     base = path.resolve().parent
-    host, _, port = doc.get("bind", "127.0.0.1:7979").rpartition(":")
-    reasoning = doc.get("reasoning", {})
+    bind, reasoning = doc.get("bind", "127.0.0.1:7979"), doc.get("reasoning", {})
+    if not isinstance(bind, str) or not isinstance(reasoning, dict) or not isinstance(doc.get("inference", []), list):
+        raise ValueError("bind is text, reasoning a table and inference a list of tables")
+    host, _, port = bind.rpartition(":")
     return {
         "host": host or "127.0.0.1",
         "port": int(port),
@@ -90,7 +92,7 @@ def worker(config_path: Path) -> int:
     try:
         try:
             config = load_config(config_path)
-        except (ValueError, KeyError, TypeError) as exc:  # not TOML, a key missing, a value of the wrong kind
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:  # not TOML, a key missing, a value of the wrong kind
             raise ConfigError(f"the configuration {config_path} could not be read ({type(exc).__name__}: {exc})") from None
         if not config["service_key"]:
             if not _local(config["host"]) and not config["allow_open"]:
@@ -100,13 +102,17 @@ def worker(config_path: Path) -> int:
                         config["host"], config["port"])
         engine = Engine(config["settings"])
         engine.open()
+        service = Service(engine, query_timeout_s=config["query_timeout_s"], hard_timeout_s=config["hard_timeout_s"],
+                          service_key=config["service_key"], max_body=config["max_body"])
+        try:
+            server = make_server(service, config["host"], config["port"])
+        except OSError as exc:  # the address is taken, or is not one of this machine's
+            engine.close()
+            raise ConfigError(f"cannot listen on {config['host']}:{config['port']} ({exc})") from None
     except (StoreError, ReasoningError, ConfigError, OSError) as exc:
         log.error("cannot start: %s", exc)
         return 2
-    service = Service(engine, query_timeout_s=config["query_timeout_s"], hard_timeout_s=config["hard_timeout_s"],
-                      service_key=config["service_key"], max_body=config["max_body"])
     service.start_watchdog()
-    server = make_server(service, config["host"], config["port"])
 
     def stop(*_) -> None:
         raise KeyboardInterrupt

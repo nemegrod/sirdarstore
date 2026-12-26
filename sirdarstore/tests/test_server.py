@@ -152,10 +152,12 @@ def test_the_watchdog_restarts_the_worker_and_the_data_is_back(tmp_path):
         process.wait(timeout=10)
 
 
-def raw(base: str, request: bytes) -> bytes:
+def raw(base: str, request: bytes, half_close: bool = False) -> bytes:
     host, port = base.removeprefix("http://").split(":")
     with socket.create_connection((host, int(port)), timeout=5) as sock:
         sock.sendall(request)
+        if half_close:  # the caller stops sending before the body is whole
+            sock.shutdown(socket.SHUT_WR)
         sock.settimeout(2)
         got = b""
         try:
@@ -181,7 +183,21 @@ def test_a_body_is_never_taken_for_a_request_and_a_chunked_put_empties_nothing(s
     answer = raw(base, b"POST /update HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: "
                  + str(len(hidden)).encode() + b"\r\n\r\n" + hidden)
     assert answer.startswith(b"HTTP/1.1 401") and answer.count(b"HTTP/1.1 ") == 1
-    assert raw(base, b"POST /update HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n").startswith(b"HTTP/1.1 400")
+    keyed = b"POST /update HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nContent-Type: application/sparql-update\r\n"
+    assert raw(base, keyed + b"Content-Length: -1\r\n\r\n").startswith(b"HTTP/1.1 400")
+    # two lengths, and a body that ends before its length: answered 400, and nothing is written
+    two = raw(base, keyed + b"Content-Length: 0\r\nContent-Length: 44\r\n\r\nPOST /admin/checkpoint HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert two.startswith(b"HTTP/1.1 400") and two.count(b"HTTP/1.1 ") == 1
+    cut = b"DELETE WHERE { GRAPH <urn:t:kept> { ?s ?p ?o } }"
+    answer = raw(base, keyed + b"Content-Length: " + str(len(cut) + 60).encode() + b"\r\n\r\n" + cut, half_close=True)
+    assert answer.startswith(b"HTTP/1.1 400")
+    assert call(base, "GET", graph, headers={**auth, "Accept": "application/n-triples"})[1].count(b"\n") == 1
+    # SERVICE hidden behind what one reading takes for a comment or for no IRI at all
+    for hidden_call in ("SELECT * WHERE { #x\r SERVICE <http://127.0.0.1:9/s> { ?s ?p ?o } }",
+                        "SELECT * WHERE { ?s <http://x/\u00a0#> ?o . SERVICE <http://127.0.0.1:9/s> { ?s ?p ?o } }",
+                        "SELECT * WHERE { ?s <http://x/\\u0041#> ?o . SERVICE <http://127.0.0.1:9/s> { ?s ?p ?o } }"):
+        body = urllib.parse.urlencode({"query": hidden_call}).encode()
+        assert call(base, "POST", "/query", body, {**auth, "Content-Type": "application/x-www-form-urlencoded"})[0] == 400
     assert call(base, "PUT", "/data?graph=not%20an%20iri", b"", {**auth, "Content-Type": "text/turtle"})[0] == 400
     assert call(base, "POST", "/update", b"\xff\xfe", {**auth, "Content-Type": "application/sparql-update"})[0] == 400
     service_query = urllib.parse.urlencode({"query": "SELECT * WHERE { SERVICE <http://127.0.0.1:9/s> { ?s ?p ?o } }"}).encode()

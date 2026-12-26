@@ -97,12 +97,13 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-Thirty-six tests: the update forms, inference per graph from the ontology's axioms, writes
-followed and equal to a full derivation, removals among nodes that hold each other up, random
-ontologies with random writes checked against a full derivation, the rule sets switched by
-themselves, an axiom in a data graph of its own, individuals in a schema graph, a reader during a full
-derivation, the equality rules, the store back from disk, a
-damaged journal, a journal record that could not be written, a changed configuration, the HTTP
+Forty tests: the update forms, inference per graph from the ontology's axioms, writes
+followed and equal to a full derivation, removals among nodes that hold each other up, a write
+that removes and adds, random ontologies with random writes checked against a full derivation,
+the rule sets switched by themselves, an axiom in a data graph of its own, an axiom that is
+itself derived, individuals in a schema graph, a reader during writes and during a full
+derivation, the equality rules, the store back from disk, blank nodes over a restart, a damaged
+journal, a journal record that could not be written, a changed configuration, the HTTP
 protocol with malformed requests, the time limit, and the watchdog restart with the data intact.
 
 ## Measured
@@ -117,11 +118,11 @@ milliseconds. Same rows in every case.
 | Question | plain | sirdarstore |
 |---|---:|---:|
 | Q1 Orders per main line in a year | 48 | 94 |
-| Q2 Amount per month for one main line | 14 | 43 |
-| Q3 Everything that is an order | 83 | 14 |
+| Q2 Amount per month for one main line | 14 | 42 |
+| Q3 Everything that is an order | 84 | 14 |
 | Q4 Amount per campaign | 5 | 18 |
 | Q5 Returns per main line in one month | 5 | 9 |
-| Q6 A whole year, 4,918 orders with day, amount, kind and main line | 668 | 448 |
+| Q6 A whole year, 4,918 orders with day, amount, kind and main line | 677 | 460 |
 | Q7 Orders of one sub line (the same query both ways) | 3 | 7 |
 
 Read this as it stands: at this size the gain is shorter queries, not speed. Queries that would
@@ -132,16 +133,16 @@ do not need, Q1 took 76 ms and Q6 333 ms.
 
 | Write, with the derived graph kept up to date | ms |
 |---|---:|
-| Add one order | 39 |
-| Move it to another product line | 56 |
-| State a class of one's own in the data graph and use it | 29 |
-| Let it use an offer (credited to offer, promotion and campaign follows) | 30 |
-| Delete it | 65 |
-| Add 500 orders | 482 |
+| Add one order | 32 |
+| Move it to another product line | 66 |
+| State a class of one's own in the data graph and use it | 44 |
+| Let it use an offer (credited to offer, promotion and campaign follows) | 44 |
+| Delete it | 77 |
+| Add 500 orders | 402 |
 
 - Every write figure is one write, with the journal's fsync and HTTP; they vary by some tens of
   milliseconds from run to run.
-- First load of 62,700 statements with 83,000 derived: 6.8 s. Restart from disk: 2.4 s.
+- First load of 62,700 statements with 83,000 derived: 7.1 s. Restart from disk: 2.2 s.
 - A full derivation of one graph (`verify`): 4.0 s. After all the writes it found no difference.
 - A runaway query with a 2 s limit: 503 after 2.0 s; the next query took 6 ms.
 - Two data graphs in one store: a view of the second held 400 of 400 of its own orders by type
@@ -157,9 +158,17 @@ do not need, Q1 took 76 ms and Q6 333 ms.
 - The reasoner runs its rules as SPARQL queries. A full derivation takes seconds, not
   milliseconds, and the equality rules read widely: a write that touches many `owl:sameAs`
   neighbours falls back to a full derivation.
-- A read that runs while a write is applied may see the written statements a moment before what
-  follows from them; after a schema change the data graphs follow one at a time. Derived
-  statements with blank nodes are swapped one by one. Reads are never blocked by writes.
+- A read sees a write whole, its statements together with what follows from them, with one
+  exception: a write that makes a whole graph be derived again (a schema change, an axiom in a
+  data graph that changes the rules, more nodes touched than `focus_limit`). Its statements are
+  seen before what follows from them, and after a schema change the data graphs follow one at a
+  time. Each derived graph still changes in one step.
+- A read that is started while a write is being applied waits for it, tens of milliseconds for
+  an ordinary write. A read that had to be started again twice because writes kept coming makes
+  the next write wait until it has been started.
+- A graph named like a derived graph (a data graph's name with the derived suffix, or with
+  `/building` after that) is the store's own. Statements written there while inference was off
+  are replaced when inference is switched on; a warning is logged.
 - A statement that a data graph states and that also follows from the schema alone is held by
   both the data graph and the schema's derived graph, so a query that reads them together gets
   it twice.
@@ -167,7 +176,8 @@ do not need, Q1 took 76 ms and Q6 333 ms.
   data graph describes the same node. Nothing is read from the other graph.
 - The `WHERE` of an update runs inside the write and has no time limit of its own; the watchdog
   ends the worker when it passes the hard limit.
-- `SERVICE` is refused by a check on the query text.
+- `SERVICE` is refused by a check on the query text, made in two ways. A query that only
+  holds text that looks like a service call, in a string or a comment, is refused too.
 - Update details that differ from SPARQL 1.1: a blank node in a template that is used in two
   `GRAPH` blocks becomes two nodes, and `USING NAMED` without `USING` leaves the default graph
   as it is.

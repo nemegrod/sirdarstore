@@ -10,6 +10,7 @@ The configuration (TOML), every key optional:
     bind = "127.0.0.1:7979"
     data_dir = "data"              # left out: in memory only, nothing survives a restart
     schema_graphs = ["urn:example:ontology"]
+    schema_derived_graph = "urn:example:ontology/inferred"   # what follows from the schema alone; this is the default
     query_timeout_s = 30           # a query is answered 503 after this; a request may ask for less
     hard_timeout_s = 120           # a query still running after this ends the worker
     focus_limit = 5000
@@ -60,6 +61,7 @@ def load_config(path: Path) -> dict:
         "settings": Settings(
             data_dir=(base / doc["data_dir"]) if "data_dir" in doc else None,
             schema_graphs=list(doc.get("schema_graphs", [])),
+            schema_derived_graph=str(doc.get("schema_derived_graph", "")),
             inference=[Inference(i["graph_prefix"], i.get("derived_suffix", "/inferred")) for i in doc.get("inference", [])],
             focus_limit=int(doc.get("focus_limit", 5000)),
             checkpoint_bytes=int(float(doc.get("checkpoint_mb", 32)) * 1024 * 1024),

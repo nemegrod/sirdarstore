@@ -27,9 +27,7 @@ a wider class or property (scm-svf1/2, scm-avf1/2), so a member of "some owns
 Dog" is not concluded to be a member of "some owns Animal".
 
 Also not done: an axiom that is itself derived is not acted on (a property
-typed transitive through a sub class of owl:TransitiveProperty), and a node
-that is a subject in a schema graph gets no derived statements in a data
-graph (see `Engine._member`).
+typed transitive through a sub class of owl:TransitiveProperty).
 
 A rule is a SPARQL CONSTRUCT whose template has `?focus` as its only subject.
 `compile` reads the schema (the schema graphs and the data graph) and gives

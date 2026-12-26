@@ -59,6 +59,8 @@ def test_every_write_leaves_what_a_full_derivation_gives(equality):
                                  reasoning=Reasoning(rdfs=True, owl_rl=True, equality=equality)))
         engine.open()
         axioms = " . ".join(AXIOMS[r.choice(kinds)](r) for _ in range(r.randint(2, 6)))
+        if seed % 2:  # individuals described in the schema graph, as a shared code list would be
+            axioms += " . " + " . ".join(statement(r, equality) for _ in range(r.randint(1, 4)))
         engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ {axioms} }} }}")
         stated: list[str] = []
         for _ in range(12):
@@ -71,4 +73,4 @@ def test_every_write_leaves_what_a_full_derivation_gives(equality):
                 stated.extend(s for s in chosen if s not in stated)
                 write = f"INSERT DATA {{ GRAPH <{GRAPH}> {{ {' . '.join(chosen)} }} }}"
             engine.update(PRE + write)
-            assert engine.verify() == {GRAPH: [0, 0]} or not engine.graph_quads(GRAPH), (seed, axioms, write)
+            assert all(diff == [0, 0] for diff in engine.verify().values()), (seed, axioms, write)

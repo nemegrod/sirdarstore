@@ -279,3 +279,53 @@ def test_service_is_off_and_blank_nodes_belong_to_their_request():
     for value in ("one", "two"):
         engine.update(f"INSERT DATA {{ GRAPH <urn:t:plain> {{ _:b <urn:name> '{value}' }} }}")
     assert count(engine, "SELECT DISTINCT ?s WHERE { ?s <urn:name> ?v }", ["urn:t:plain"]) == 2
+
+
+def test_individuals_in_a_schema_graph_are_reasoned_over_once_for_all():
+    # A shared code list lives in the schema graph. What follows from it alone is in the schema's
+    # own derived graph; a data graph's derived graph holds only what its own statements add.
+    engine = make()
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{SCHEMA}> {{
+        ex:broader a owl:TransitiveProperty . ex:inAny owl:propertyChainAxiom ( ex:in ex:broader ) .
+        ex:Apples ex:broader ex:Fruit . ex:Fruit ex:broader ex:Food .
+        ex:EUR a ex:Currency . ex:Currency rdfs:subClassOf ex:Unit .
+        ex:Priced owl:onProperty ex:unit ; owl:someValuesFrom ex:Unit }} }}""")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:t1 ex:in ex:Apples ; ex:unit ex:EUR }} }}")
+    shared = SCHEMA + "/inferred"
+    assert count(engine, "ex:Apples ex:broader ex:Food", [shared]) == 1
+    assert count(engine, "ex:EUR a ex:Unit", [shared]) == 1
+    view = [SCHEMA, shared, NORTH, NORTH + "/inferred"]
+    assert count(engine, "ex:t1 ex:inAny ?x", view) == 2  # Fruit and Food
+    assert count(engine, "ex:t1 a ex:Priced", view) == 1
+    assert count(engine, "ex:EUR ?p ?o", [NORTH + "/inferred"]) == 0  # nothing of the schema's is repeated
+    with pytest.raises(WriteRefused):
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{shared}> {{ ex:EUR a ex:Coin }} }}")
+    # the code list changes: every graph follows
+    engine.update(PRE + f"DELETE DATA {{ GRAPH <{SCHEMA}> {{ ex:Fruit ex:broader ex:Food }} }}")
+    assert count(engine, "ex:t1 ex:inAny ?x", view) == 1
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_a_reader_never_sees_a_derived_graph_half_built():
+    import threading
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit }} }}")
+    orders = " . ".join(f"ex:o{n} a ex:Apples" for n in range(3000))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
+    seen, stop = set(), threading.Event()
+
+    def read() -> None:
+        while not stop.is_set():
+            seen.add(count(engine, "?order a ex:Fruit", [NORTH + "/inferred"]))
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+        for n in range(3):  # each derives the whole graph again; nothing derived changes
+            result = engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Pears{n} rdfs:subClassOf ex:Fruit }} }}")
+            assert result.full_recompute == [NORTH]
+            engine.verify()
+    finally:
+        stop.set()
+        reader.join()
+    assert seen == {3000}

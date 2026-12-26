@@ -138,7 +138,7 @@ owl_rl = true
         plain.load(ontology, format=ox.RdfFormat.TURTLE, to_graph=ox.NamedNode(model.ONTOLOGY_GRAPH))
         plain.load(data, format=ox.RdfFormat.N_TRIPLES, to_graph=ox.NamedNode(NORTH))
         plain_graphs = [ox.NamedNode(model.ONTOLOGY_GRAPH), ox.NamedNode(NORTH)]
-        view = [model.ONTOLOGY_GRAPH, NORTH, NORTH + "/inferred"]
+        view = [model.ONTOLOGY_GRAPH, model.ONTOLOGY_GRAPH + "/inferred", NORTH, NORTH + "/inferred"]
 
         def ask_plain(text: str) -> list[dict]:
             raw = plain.query(model.PREFIXES + text, default_graph=plain_graphs).serialize(format=ox.QueryResultsFormat.JSON)
@@ -184,7 +184,7 @@ owl_rl = true
         # two data graphs in one store: each has a derived graph of its own
         put(SOUTH, model.generate("south", 400))
         orders_of = model.PREFIXES + "SELECT (COUNT(DISTINCT ?o) AS ?n) WHERE { ?o a shop:Order . FILTER(STRSTARTS(STR(?o), '%s')) }"
-        south_view = [model.ONTOLOGY_GRAPH, SOUTH, SOUTH + "/inferred"]
+        south_view = [model.ONTOLOGY_GRAPH, model.ONTOLOGY_GRAPH + "/inferred", SOUTH, SOUTH + "/inferred"]
         results["two_graphs"] = {
             "south_has": 400,
             "south_sees_of_its_own": int(select(orders_of % (model.ID + "south/"), south_view)[0]["n"]["value"]),

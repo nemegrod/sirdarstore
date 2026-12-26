@@ -2,8 +2,8 @@
  "orders": 15000,
  "runs": 9,
  "load": {
-  "schema_s": 0.03,
-  "data_with_derivation_s": 5.74,
+  "schema_s": 0.08,
+  "data_with_derivation_s": 6.8,
   "stated": 62726,
   "derived": 83017
  },
@@ -12,24 +12,24 @@
    "id": "Q1",
    "about": "orders per main line in a year",
    "rows": 8,
-   "plain": 46.1,
-   "sirdarstore": 75.7,
+   "plain": 47.8,
+   "sirdarstore": 93.9,
    "same_rows": true
   },
   {
    "id": "Q2",
    "about": "amount per month for one main line",
    "rows": 12,
-   "plain": 13.6,
-   "sirdarstore": 28.8,
+   "plain": 13.5,
+   "sirdarstore": 42.5,
    "same_rows": true
   },
   {
    "id": "Q3",
    "about": "everything that is an order",
    "rows": 1,
-   "plain": 80.4,
-   "sirdarstore": 8.1,
+   "plain": 82.7,
+   "sirdarstore": 13.9,
    "same_rows": true
   },
   {
@@ -37,23 +37,23 @@
    "about": "amount per campaign",
    "rows": 12,
    "plain": 5.0,
-   "sirdarstore": 11.9,
+   "sirdarstore": 18.1,
    "same_rows": true
   },
   {
    "id": "Q5",
    "about": "returns per main line in one month",
    "rows": 8,
-   "plain": 5.4,
-   "sirdarstore": 6.2,
+   "plain": 5.2,
+   "sirdarstore": 9.2,
    "same_rows": true
   },
   {
    "id": "Q6",
    "about": "a whole year: every order with day, amount, kind and main line",
    "rows": 4918,
-   "plain": 663.0,
-   "sirdarstore": 333.4,
+   "plain": 668.0,
+   "sirdarstore": 448.4,
    "same_rows": true
   },
   {
@@ -61,28 +61,32 @@
    "about": "orders of one sub line (the same query both ways)",
    "rows": 378,
    "plain": 2.9,
-   "sirdarstore": 5.7,
+   "sirdarstore": 6.8,
    "same_rows": true
   }
  ],
  "writes": {
   "before": 1806,
-  "insert_one_ms": 59.0,
+  "insert_one_ms": 39.0,
   "after_insert": 1807,
-  "move_to_other_line_ms": 74.8,
+  "move_to_other_line_ms": 56.1,
   "after_move": 1806,
-  "own_class_ms": 63.5,
+  "own_class_ms": 29.3,
   "after_own_class": 1807,
-  "use_offer_ms": 62.9,
+  "use_offer_ms": 29.7,
   "credited_to_nodes": 3,
-  "delete_one_ms": 86.4,
+  "delete_one_ms": 64.5,
   "after_delete": 1806,
-  "insert_500_ms": 366.2,
+  "insert_500_ms": 481.8,
   "after_500": 2306
  },
  "verify": {
   "seconds": 4.0,
   "differences": {
+   "urn:bench:ontology/inferred": [
+    0,
+    0
+   ],
    "urn:bench:shop:north": [
     0,
     0
@@ -98,12 +102,12 @@
   "asked_s": 2,
   "outcome": "HTTP 503",
   "returned_after_s": 2.0,
-  "next_query_ms": 5.8
+  "next_query_ms": 5.7
  },
  "restart": {
   "seconds": 2.44,
-  "quads_before": 158982,
-  "quads_after": 158982,
+  "quads_before": 159022,
+  "quads_after": 159022,
   "count_after": 2306
  }
 }

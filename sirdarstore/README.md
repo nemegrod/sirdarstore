@@ -31,17 +31,23 @@ production. The section Known limits says what is missing.
     `allValuesFrom`, intersections, unions and `oneOf`. They follow the W3C rule tables
     ([OWL 2 Profiles, section 4.3](https://www.w3.org/TR/owl2-profiles/#Reasoning_in_OWL_2_RL_and_RDF_Graphs_using_Rules)).
   - `equality`: the `owl:sameAs` rules of OWL 2 RL, off unless asked for.
-- **A derived graph per data graph.** Every data graph that the configuration names gets a derived
-  graph of its own, `<graph>/inferred`, holding what the rules give for the nodes of that graph
-  read with the schema graphs, and never a statement that is already stated. A derivation never
-  reads another data graph. A reader gets the conclusions by naming the derived graph together
-  with the data graph and the schema graphs, and leaves them out by not naming it.
+- **A derived graph per data graph.** The schema graphs share one derived graph
+  (`<first schema graph>/inferred`), holding what follows from the schema alone: the closure of
+  its classes and properties, and conclusions about individuals kept there, such as a code list.
+  Every data graph that the configuration names gets a derived graph of its own,
+  `<graph>/inferred`, holding only what its own statements add, and never a statement that the
+  schema, the schema's derived graph or the data graph already holds. A derivation never reads
+  another data graph. A reader gets the conclusions by naming four graphs: the schema, the
+  schema's derived graph, the data graph and its derived graph. Leaving the derived graphs out
+  gives the stated data alone.
 - **Kept up to date.** A write derives again only for the nodes it touches and those whose
   derivation reads them. After a removal, nodes that read each other in a circle are derived
   together, so nothing stays that only old conclusions held up. A change of a schema graph, a
   change of what the rules read from the schema, or a blank node in the change derives the whole
-  graph again. Derived statements are journaled like stated ones, so a restart derives nothing;
-  changed reasoning settings derive everything again at start.
+  graph again. That is done beside the derived graph, and what differs is written in one step:
+  a reader sees the old derived graph or the new one, never a half built one. Derived statements
+  are journaled like stated ones, so a restart derives nothing; a changed configuration derives
+  everything again at start.
 - **Closed by default.** SPARQL `SERVICE` and `LOAD` are refused, so the store calls no other
   server (`allow_service = true` opens `SERVICE`). Without a service key it only starts on a
   loopback address, unless `allow_open = true`.
@@ -91,10 +97,11 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-Thirty-four tests: the update forms, inference per graph from the ontology's axioms, writes
+Thirty-six tests: the update forms, inference per graph from the ontology's axioms, writes
 followed and equal to a full derivation, removals among nodes that hold each other up, random
 ontologies with random writes checked against a full derivation, the rule sets switched by
-themselves, an axiom in a data graph of its own, the equality rules, the store back from disk, a
+themselves, an axiom in a data graph of its own, individuals in a schema graph, a reader during a full
+derivation, the equality rules, the store back from disk, a
 damaged journal, a journal record that could not be written, a changed configuration, the HTTP
 protocol with malformed requests, the time limit, and the watchdog restart with the data intact.
 
@@ -109,30 +116,32 @@ milliseconds. Same rows in every case.
 
 | Question | plain | sirdarstore |
 |---|---:|---:|
-| Q1 Orders per main line in a year | 46 | 76 |
-| Q2 Amount per month for one main line | 14 | 29 |
-| Q3 Everything that is an order | 80 | 8 |
-| Q4 Amount per campaign | 5 | 12 |
-| Q5 Returns per main line in one month | 5 | 6 |
-| Q6 A whole year, 4,918 orders with day, amount, kind and main line | 663 | 333 |
-| Q7 Orders of one sub line (the same query both ways) | 3 | 6 |
+| Q1 Orders per main line in a year | 48 | 94 |
+| Q2 Amount per month for one main line | 14 | 43 |
+| Q3 Everything that is an order | 83 | 14 |
+| Q4 Amount per campaign | 5 | 18 |
+| Q5 Returns per main line in one month | 5 | 9 |
+| Q6 A whole year, 4,918 orders with day, amount, kind and main line | 668 | 448 |
+| Q7 Orders of one sub line (the same query both ways) | 3 | 7 |
 
 Read this as it stands: at this size the gain is shorter queries, not speed. Queries that would
-walk the whole hierarchy (Q3, Q6) are faster on derived statements; narrow ones are a little
-slower, because a read goes over three graphs and HTTP (Q7 shows that cost by itself).
+walk the whole hierarchy (Q3, Q6) are faster on derived statements; narrow ones are slower,
+because a read goes over four graphs and HTTP (Q7 shows that cost by itself). Every graph read
+together costs: with three graphs, leaving out the schema's derived graph, which these questions
+do not need, Q1 took 76 ms and Q6 333 ms.
 
 | Write, with the derived graph kept up to date | ms |
 |---|---:|
-| Add one order | 59 |
-| Move it to another product line | 75 |
-| State a class of one's own in the data graph and use it | 64 |
-| Let it use an offer (credited to offer, promotion and campaign follows) | 63 |
-| Delete it | 86 |
-| Add 500 orders | 366 |
+| Add one order | 39 |
+| Move it to another product line | 56 |
+| State a class of one's own in the data graph and use it | 29 |
+| Let it use an offer (credited to offer, promotion and campaign follows) | 30 |
+| Delete it | 65 |
+| Add 500 orders | 482 |
 
 - Every write figure is one write, with the journal's fsync and HTTP; they vary by some tens of
   milliseconds from run to run.
-- First load of 62,700 statements with 83,000 derived: 5.7 s. Restart from disk: 2.4 s.
+- First load of 62,700 statements with 83,000 derived: 6.8 s. Restart from disk: 2.4 s.
 - A full derivation of one graph (`verify`): 4.0 s. After all the writes it found no difference.
 - A runaway query with a 2 s limit: 503 after 2.0 s; the next query took 6 ms.
 - Two data graphs in one store: a view of the second held 400 of 400 of its own orders by type
@@ -149,10 +158,11 @@ slower, because a read goes over three graphs and HTTP (Q7 shows that cost by it
   milliseconds, and the equality rules read widely: a write that touches many `owl:sameAs`
   neighbours falls back to a full derivation.
 - A read that runs while a write is applied may see the written statements a moment before what
-  follows from them, and while a whole graph is derived again (after a schema change, or during
-  `verify`) its derived graph is read half built. Reads are never blocked by writes.
-- A node that is a subject in a schema graph gets no derived statements in a data graph, so a
-  code list or taxonomy of individuals kept in a schema graph is not reasoned over.
+  follows from them; after a schema change the data graphs follow one at a time. Derived
+  statements with blank nodes are swapped one by one. Reads are never blocked by writes.
+- A statement that a data graph states and that also follows from the schema alone is held by
+  both the data graph and the schema's derived graph, so a query that reads them together gets
+  it twice.
 - A derived graph holds statements about the nodes its data graph mentions, also when another
   data graph describes the same node. Nothing is read from the other graph.
 - The `WHERE` of an update runs inside the write and has no time limit of its own; the watchdog

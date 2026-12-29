@@ -401,3 +401,34 @@ def test_a_reader_never_sees_a_write_half_applied():
         reader.join()
     assert seen <= {(1500, 0), (1500, 1200)}
     assert not any(name.endswith("/building") for name in graphs)
+
+
+def test_a_reader_never_sees_a_write_to_two_graphs_half_applied():
+    # One write to two graphs: the first is derived in full, the second only where the write touches it.
+    import threading
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit }} }}")
+    orders = " . ".join(f"ex:o{n} a ex:Apples" for n in range(1500))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
+    notes = " . ".join(f"ex:o{n} ex:note 'n'" for n in range(1200))
+    seen, stop = set(), threading.Event()
+
+    def read() -> None:
+        while not stop.is_set():
+            # the derived types, which these writes do not change, and the notes: all of them or none
+            seen.add((count(engine, "?order a ex:Fruit", [NORTH + "/inferred"]), count(engine, "?order ex:note ?n", [NORTH])))
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+        for n in range(2):
+            other = f"urn:t:shop:other{n}"  # the first write to a graph derives the whole of it, and so does a blank node
+            result = engine.update(PRE + f"INSERT DATA {{ GRAPH <{other}> {{ _:b ex:name 'n' }} GRAPH <{NORTH}> {{ {notes} }} }}")
+            assert result.full_recompute == [other]
+            result = engine.update(PRE + f"DELETE WHERE {{ GRAPH <{other}> {{ ?s ex:name ?o }} }} ; "
+                                         f"DELETE DATA {{ GRAPH <{NORTH}> {{ {notes} }} }}")
+            assert result.full_recompute == [other]
+    finally:
+        stop.set()
+        reader.join()
+    assert seen <= {(1500, 0), (1500, 1200)}

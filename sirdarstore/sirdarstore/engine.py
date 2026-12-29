@@ -486,6 +486,8 @@ class Engine:
                     compiled = reasoner.compile(self.store, self._dataset(graph), self.settings.reasoning)
                     rules = compiled[0] if compiled[1] == self._compiled[graph][1] and not (sides[0] and sides[1]) else None
                 if rules is not None:
+                    # A graph before this one may have been derived in full, which leaves the gate open.
+                    self._gate.close()
                     change = self._focused(graph, rules, sides[0], sides[1])
             if change is None:
                 result.full_recompute.append(graph)

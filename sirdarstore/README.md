@@ -97,7 +97,7 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-Forty tests: the update forms, inference per graph from the ontology's axioms, writes
+Forty-one tests: the update forms, inference per graph from the ontology's axioms, writes
 followed and equal to a full derivation, removals among nodes that hold each other up, a write
 that removes and adds, random ontologies with random writes checked against a full derivation,
 the rule sets switched by themselves, an axiom in a data graph of its own, an axiom that is

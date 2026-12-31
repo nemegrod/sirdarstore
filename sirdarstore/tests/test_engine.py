@@ -432,3 +432,78 @@ def test_a_reader_never_sees_a_write_to_two_graphs_half_applied():
         stop.set()
         reader.join()
     assert seen <= {(1500, 0), (1500, 1200)}
+
+
+def objects(engine: Engine, graph: str, predicate: str) -> list[str]:
+    import pyoxigraph as ox
+    return sorted(q.object.value for q in engine.store.quads_for_pattern(
+        None, ox.NamedNode("http://example.org/" + predicate), None, ox.NamedNode(graph)))
+
+
+@pytest.mark.parametrize("graph", [NORTH, "urn:t:plain"])
+@pytest.mark.parametrize("seeded", [True, False])
+def test_a_value_written_another_way_than_the_store_keeps_it_stays_deleted(tmp_path, graph, seeded):
+    # The store keeps 19.90 as 19.9. One request adds it and then moves it to another property.
+    engine = make(tmp_path)
+    if seeded:
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{graph}> {{ ex:o0 ex:note 'n' }} }}")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{graph}> {{ ex:o1 ex:amount 19.90 }} }} ; "
+                        f"WITH <{graph}> DELETE {{ ?o ex:amount ?a }} INSERT {{ ?o ex:total ?a }} WHERE {{ ?o ex:amount ?a }}")
+    assert (objects(engine, graph, "amount"), objects(engine, graph, "total")) == ([], ["19.9"])
+    engine.close()
+    engine = make(tmp_path)
+    assert (objects(engine, graph, "amount"), objects(engine, graph, "total")) == ([], ["19.9"])
+    engine.close()
+
+
+def test_a_refused_write_leaves_no_value_written_another_way(monkeypatch):
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:o0 ex:note 'n' }} }}")
+    before = set(engine.store)
+
+    def fail(*args):
+        raise StoreError("no room")
+    monkeypatch.setattr(engine, "_append", fail)
+    with pytest.raises(StoreError):
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:o1 ex:amount 19.90 }} }} ; "
+                            f"DELETE WHERE {{ GRAPH <{NORTH}> {{ ?o ex:amount ?a }} }} ; "
+                            f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:o2 ex:note 'n' }} }}")
+    assert set(engine.store) == before
+
+
+@pytest.mark.parametrize("schema, data, conclusion", [
+    ("ex:Mutual rdfs:subClassOf owl:SymmetricProperty", "ex:knows a ex:Mutual . ex:x ex:knows ex:y", "ex:y ex:knows ex:x"),
+    ("ex:narrower rdfs:subPropertyOf rdfs:subPropertyOf", "ex:knows ex:narrower ex:met . ex:x ex:knows ex:y", "ex:x ex:met ex:y"),
+])
+def test_a_rule_that_rests_on_a_derived_axiom_runs_after_it(schema, data, conclusion):
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ {schema} }} }}")
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {data} }} }}")
+    assert count(engine, conclusion, north_view()) == 1
+    # A later write that only touches the nodes does not take it away.
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:knows rdfs:label 'k' . ex:x rdfs:label 'x' . ex:y rdfs:label 'y' }} }}")
+    assert count(engine, conclusion, north_view()) == 1
+
+
+def test_a_service_call_is_seen_however_it_is_written():
+    engine = make()
+    engine.update("INSERT DATA { GRAPH <urn:t:plain> { <urn:a> <urn:n> 1e5 ; <urn:n> true ; <urn:n> 'x' } }")
+    call = "SERVICE <http://127.0.0.1:9/sparql> { ?s ?p ?o }"
+    for where in (f"<urn:a> <urn:n> 1e5{call}", f"<urn:a> <urn:n> true{call}", f"<urn:a> <urn:n> 'x'{call}",
+                  "BIND('a' AS ?a) FILTER(?a<'x>#') SERVICE #c\n<http://127.0.0.1:9/sparql> { ?s ?p ?o }",
+                  f"BIND('a' AS ?a) FILTER(?a<'x>#').{call}", call.lower(), call.replace("<", "SILENT <", 1)):
+        with pytest.raises(UpdateRefused):
+            count(engine, where, ["urn:t:plain"])
+        with pytest.raises(UpdateRefused):
+            engine.update(f"INSERT {{ GRAPH <urn:t:plain> {{ <urn:a> <urn:q> ?o }} }} WHERE {{ {where} }}")
+
+
+def test_a_name_or_a_text_that_holds_the_word_service_is_no_call():
+    engine = make()
+    engine.update(PRE + "INSERT DATA { GRAPH <urn:t:plain> { ex:a ex:myservice <http://example.org/service#b> ; "
+                        "ex:note 'SERVICE <http://example.org/> { }' } }")
+    assert count(engine, "?service ex:myservice ?Service", ["urn:t:plain"]) == 1
+    assert count(engine, "?s ex:note 'SERVICE <http://example.org/> { }' # SERVICE <http://example.org/> {\n", ["urn:t:plain"]) == 1
+    engine.update(PRE + "INSERT { GRAPH <urn:t:plain> { ?s ex:seen ?service } } "
+                        "WHERE { GRAPH <urn:t:plain> { ?s ex:myservice ?service } }")
+    assert objects(engine, "urn:t:plain", "seen") == ["http://example.org/service#b"]

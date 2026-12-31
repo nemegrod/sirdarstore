@@ -70,3 +70,18 @@ def test_using_without_using_named_leaves_no_named_graphs():
         store.add(ox.Quad(ox.NamedNode("http://example.org/a"), ox.NamedNode("http://example.org/p"), ox.Literal("v"), ox.NamedNode(graph)))
     step = upd.parse(PRE + "INSERT { GRAPH ex:out { ?s ex:q ?o } } USING ex:g1 WHERE { GRAPH ex:g2 { ?s ex:p ?o } }")[0]
     assert upd.template_quads(store, step, step.insert) == []
+
+
+@pytest.mark.parametrize("function", ["UUID()", "STRUUID()", "RAND()", "NOW()", "BNODE()", "uuid ( )"])
+def test_a_function_with_a_new_value_each_time_is_refused_for_several_graph_blocks(function):
+    where = f"WHERE {{ BIND({function} AS ?new) }}"
+    with pytest.raises(upd.UpdateRefused):  # the WHERE is run once for each block: the two would not agree
+        upd.parse(PRE + f"INSERT {{ GRAPH ex:g {{ ex:a ex:p ?new }} GRAPH ex:h {{ ex:b ex:p ?new }} }} {where}")
+    upd.parse(PRE + f"INSERT {{ GRAPH ex:g {{ ex:a ex:p ?new ; ex:q ?new }} }} {where}")
+
+
+def test_a_new_value_in_the_place_of_an_old_one_is_taken():
+    upd.parse(PRE + "WITH ex:g DELETE { ?s ex:at ?old } INSERT { ?s ex:at ?new } WHERE { ?s ex:at ?old BIND(NOW() AS ?new) }")
+    upd.parse(PRE + "INSERT { GRAPH ex:g { ?s ex:p ?now } GRAPH ex:h { ?s ex:p ex:uuid } } WHERE { ?s ex:now ?now ; ex:q 'RAND()' }")
+    with pytest.raises(upd.UpdateRefused):  # the two sides would not be about the same statements
+        upd.parse(PRE + "WITH ex:g DELETE { ?s ex:p ?o } INSERT { ?s ex:q ?o } WHERE { ?s ex:p ?o FILTER(RAND() < 0.5) }")

@@ -54,6 +54,7 @@ META = "snapshot.json"
 JOURNAL = "journal.jsonl"
 LOCK = "LOCK"
 SCHEMA = ""  # stands for the schema graphs where a data graph is named
+NO_SERVICE = "SERVICE is switched off in this store, or the query, which holds the word, could not be read."
 BUILDING = "/building"  # a derived graph is built in <derived graph>/building before it is swapped in
 
 
@@ -99,6 +100,16 @@ def _nquads(quads: Iterable[ox.Quad]) -> str:
 
 def _parse_nquads(text: str) -> list[ox.Quad]:
     return list(ox.parse(text, format=ox.RdfFormat.N_QUADS)) if text else []
+
+
+def _as_stored(quads: Iterable[ox.Quad]) -> list[ox.Quad]:
+    """The quads with their values written as the store writes them."""
+    quads = list(quads)
+    if not any(isinstance(quad.object, ox.Literal) for quad in quads):
+        return quads
+    store = ox.Store()
+    store.extend(quads)
+    return list(store)
 
 
 def _graph_iri(quad: ox.Quad) -> Optional[str]:
@@ -291,8 +302,10 @@ class Engine:
     def query(self, text: str, default_graphs: list[str], named_graphs: list[str], formats: dict) -> tuple[str, bytes]:
         """Runs a query and returns (content type, body). `formats` maps 'solutions'
         and 'triples' to (content type, pyoxigraph format)."""
-        if not self.settings.allow_service and upd.uses_service(text):
-            raise upd.UpdateRefused("SERVICE is switched off in this store.")
+        if not self.settings.allow_service:
+            with self._timed():
+                if upd.uses_service(text):
+                    raise upd.UpdateRefused(NO_SERVICE)
         own_dataset = bool(default_graphs or named_graphs) or upd.names_dataset(text)
 
         def start():
@@ -343,8 +356,10 @@ class Engine:
 
     def update(self, text: str) -> WriteResult:
         steps = upd.parse(text)
-        if not self.settings.allow_service and any(upd.uses_service(step.where) for step in steps):
-            raise upd.UpdateRefused("SERVICE is switched off in this store.")
+        if not self.settings.allow_service:
+            with self._timed():
+                if any(upd.calls_service(step) for step in steps):
+                    raise upd.UpdateRefused(NO_SERVICE)
         fresh = upd.FreshBlankNodes()
 
         def changes():
@@ -389,6 +404,9 @@ class Engine:
                             raise WriteRefused(f"The graph {_graph_iri(quad)} holds derived statements and is not written to.")
                         if not isinstance(quad.object, (ox.NamedNode, ox.BlankNode, ox.Literal)):
                             raise WriteRefused("A triple term as the object of a statement is not supported.")
+                    # As the store keeps them: it writes 19.90 as 19.9, and what an operation adds must be
+                    # known again when a later one removes it.
+                    removed, added = _as_stored(removed), _as_stored(added)
                     self._gate.close()  # from here to the end of the write no read is started
                     keep = set(added)
                     for quad in dict.fromkeys(removed):
@@ -756,13 +774,15 @@ class Engine:
 
         new: set[ox.Quad] = set()
         tick = 0
+        axiom = 0  # the tick at which an axiom was last written
         written: dict[str, int] = {}  # predicate -> the tick at which a statement with it was last written
         ran: dict[str, int] = {}
         while True:
             idle = True
             for rule in rules:
                 last = ran.get(rule.name)
-                if last is not None:
+                # After a derived axiom every rule is run again: a rule may read the axioms in its own query.
+                if last is not None and axiom <= last:
                     if rule.needs is None:
                         if not any(at > last for at in written.values()):
                             continue
@@ -780,6 +800,8 @@ class Engine:
                         new |= quads
                         for predicate in {q.predicate.value for q in quads}:
                             written[predicate] = tick + 1
+                        if any(reasoner.touches_schema(q) for q in quads):
+                            axiom = tick + 1
                 if any(at == tick + 1 for at in written.values()):
                     tick += 1
             if idle:

@@ -7,8 +7,8 @@ purpose: RDFS and OWL 2 RL reasoning, kept in **a derived graph per data graph**
 conclusions about one graph never mix with those of another. It runs embedded in a program or as
 a SPARQL service of its own.
 
-It is an early version (0.2). It has tests and a benchmark, and it has not been run in
-production. The section Known limits says what is missing.
+It is an early version (0.2), with tests and a benchmark. The section Known limits says what is
+missing.
 
 ## What it is
 
@@ -19,6 +19,12 @@ production. The section Known limits says what is missing.
 - **Graphs per call.** A read names the graphs it reads (`default-graph-uri`, `named-graph-uri`); a
   write names the graph it writes (`WITH`, `GRAPH`, or `?graph=`). Who may read which graph is the
   caller's business.
+- **Keeping graphs apart.** Send both `default-graph-uri` and `named-graph-uri`, with the same
+  graphs, on every query: the query then reads those graphs and no others, whatever its text says.
+  With only one of the two, or none, the text can reach further: with `GRAPH` when only
+  `default-graph-uri` is sent, with `FROM` when only `named-graph-uri` is. An update has no such
+  parameters. It reads and writes the graphs its text names, so let the program in front write the
+  text of updates, and let it choose the graphs, never the user.
 - **Reasoner.** RDFS and OWL 2 RL rules, read from the ontology: the schema graphs and the data
   graph itself, so classes and axioms stated in a data graph count. There is no rules file and no rule outside
   the standard sets. Three sets are switched on or off each by itself, and every rule by its name
@@ -48,8 +54,8 @@ production. The section Known limits says what is missing.
   a reader sees the old derived graph or the new one, never a half built one. Derived statements
   are journaled like stated ones, so a restart derives nothing; a changed configuration derives
   everything again at start.
-- **Closed by default.** SPARQL `SERVICE` and `LOAD` are refused, so the store calls no other
-  server (`allow_service = true` opens `SERVICE`). Without a service key it only starts on a
+- **Closed by default.** SPARQL `SERVICE` and `LOAD` are refused, so that the store calls no other
+  server (`allow_service = true` opens `SERVICE`; see Known limits). Without a service key it only starts on a
   loopback address, unless `allow_open = true`.
 - **Time limit.** A query past its limit is answered 503 at once. The query cannot be stopped
   inside the process, so a watchdog ends the worker when a query passes the hard limit, and the
@@ -97,14 +103,16 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-Forty-one tests: the update forms, inference per graph from the ontology's axioms, writes
-followed and equal to a full derivation, removals among nodes that hold each other up, a write
-that removes and adds, random ontologies with random writes checked against a full derivation,
-the rule sets switched by themselves, an axiom in a data graph of its own, an axiom that is
-itself derived, individuals in a schema graph, a reader during writes and during a full
-derivation, the equality rules, the store back from disk, blank nodes over a restart, a damaged
-journal, a journal record that could not be written, a changed configuration, the HTTP
-protocol with malformed requests, the time limit, and the watchdog restart with the data intact.
+Fifty-seven tests: the update forms, and the ones that are refused, inference per graph from the
+ontology's axioms, writes followed and equal to a full derivation, removals among nodes that
+hold each other up, a write that removes and adds, random ontologies with random writes checked
+against a full derivation, the rule sets switched by themselves, an axiom in a data graph of its
+own, an axiom that is itself derived, values written another way than the store keeps them,
+service calls however they are written, individuals in a schema graph, a reader during writes
+and during a full derivation, the equality rules, the store back from disk, blank nodes over a
+restart, a damaged journal, a journal record that could not be written, a changed configuration,
+the HTTP protocol with malformed requests, the time limit, and the watchdog restart with the
+data intact.
 
 ## Measured
 
@@ -176,11 +184,15 @@ do not need, Q1 took 76 ms and Q6 333 ms.
   data graph describes the same node. Nothing is read from the other graph.
 - The `WHERE` of an update runs inside the write and has no time limit of its own; the watchdog
   ends the worker when it passes the hard limit.
-- `SERVICE` is refused by a check on the query text, made in two ways. A query that only
-  holds text that looks like a service call, in a string or a comment, is refused too.
+- pyoxigraph has no switch for `SERVICE`, so a query is checked before it is run: it is refused
+  when it can no longer be read with the word replaced by another. This is a safety net and not a
+  wall. Where a call to another server must not happen, stop outgoing traffic in the network too.
 - Update details that differ from SPARQL 1.1: a blank node in a template that is used in two
   `GRAPH` blocks becomes two nodes, and `USING NAMED` without `USING` leaves the default graph
   as it is.
+- The `WHERE` of an update is run once for each `GRAPH` block it writes. An update that would then
+  give the blocks different values, with `UUID()`, `STRUUID()`, `RAND()`, `NOW()` or `BNODE()`, is
+  refused. Names for new things are best made by the program that writes them.
 - A query given up on keeps a core until it ends or the watchdog restarts the worker; the restart
   ends every other request in flight.
 - What a write must derive again is worked out by the reasoner for each rule. `verify` is the check.

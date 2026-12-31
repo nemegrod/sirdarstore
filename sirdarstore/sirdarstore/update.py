@@ -19,6 +19,8 @@ graph are refused with `UpdateRefused`.
 from __future__ import annotations
 
 import re
+import secrets
+import string
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Optional
@@ -52,18 +54,29 @@ class Token:
     end: int
 
 
-# The word SERVICE followed by what a service call starts with, wherever it stands in the text.
-_SERVICE_ANYWHERE = re.compile(r"(?<![\w:?$.\-<#/])service(?:\s+silent)?\s*(?:<|\?|\$|[\w\-.]*:)", re.IGNORECASE)
+_SERVICE = re.compile("service", re.IGNORECASE)
 
 
-def uses_service(text: str) -> bool:
-    """Whether a query or a WHERE may call another server with SERVICE. A check on the text, made
-    twice: on the tokens, and on the text as it stands, so that text hidden from one reading (in
-    what looks like a comment or a string) is still seen by the other. The second reading also
-    refuses a string or a comment that holds what looks like a service call."""
-    if any(tok.kind == "word" and tok.text.upper() == "SERVICE" for tok in tokens(text)):
+def uses_service(query: str) -> bool:
+    """Whether a query may call another server with SERVICE. Oxigraph's own parser is asked: the word
+    is replaced by a random one wherever it stands. In a name, a string or a comment that changes
+    nothing for the parser; in the place of the keyword the query can no longer be read. A query that
+    holds the word and cannot be read in the first place is taken for one that uses it."""
+    words: dict[str, str] = {}
+
+    def other(match: re.Match) -> str:  # one word for each spelling: ?service and ?Service are two variables
+        return words.setdefault(match.group(), "".join(secrets.choice(string.ascii_lowercase) for _ in range(8)))
+
+    probe = _SERVICE.sub(other, query)
+    if not words:
+        return False
+    try:
+        ox.Store().query(probe)
+    except SyntaxError:
         return True
-    return bool(_SERVICE_ANYWHERE.search(text))
+    except (RuntimeError, ValueError, OSError):  # it was read, and holds no call
+        return False
+    return False
 
 
 def names_dataset(text: str) -> bool:
@@ -125,6 +138,21 @@ class Step:
     using: list[str] = field(default_factory=list)
     using_named: list[str] = field(default_factory=list)
     clear_graph: Optional[str] = None  # for "clear"; None is the default graph
+
+
+# Functions that give a new value each time the WHERE is run.
+_NEW_EACH_TIME = {"UUID", "STRUUID", "RAND", "NOW", "BNODE"}
+
+
+def _check_new_values(step: Step) -> None:
+    """The WHERE is run once for each graph block of the templates. Refuses what would then give the
+    blocks different values without a word: a new IRI, say, that one graph links to and no graph holds."""
+    called = _NEW_EACH_TIME & {tok.text.upper() for tok in tokens(step.where) if tok.kind == "word"}
+    if len(step.insert) < 2 and not (len(step.delete) + len(step.insert) > 1 and "RAND" in called):
+        return
+    if called:
+        raise UpdateRefused(f"{' and '.join(sorted(called))} would not give the same value in every part of this "
+                            "update. Put the value itself in the update, or write one graph at a time.")
 
 
 class _Cursor:
@@ -281,6 +309,7 @@ def parse(text: str) -> list[Step]:
                     step.using.append(prologue.resolve(cur.take()))
             cur.take_word("WHERE")
             step.where = "{" + cur.group()[0] + "\n}"
+            _check_new_values(step)
             steps.append(step)
         elif word in ("CLEAR", "DROP"):
             cur.take()
@@ -323,6 +352,15 @@ def data_quads(prologue: str, segments: list[Segment], fresh: Optional[FreshBlan
     return out
 
 
+def _template_query(step: Step, seg: Segment) -> str:
+    return f"{step.prologue}CONSTRUCT {{ {seg.text}\n}} WHERE {step.where}"
+
+
+def calls_service(step: Step) -> bool:
+    """Whether a query that the step is run as may call another server. Data is not run as one."""
+    return step.kind == "modify" and any(uses_service(_template_query(step, seg)) for seg in step.delete + step.insert)
+
+
 def template_quads(store: ox.Store, step: Step, segments: list[Segment]) -> list[ox.Quad]:
     """The quads a template gives for the solutions of the step's WHERE, on the store as it is."""
     out: list[ox.Quad] = []
@@ -333,9 +371,8 @@ def template_quads(store: ox.Store, step: Step, segments: list[Segment]) -> list
         options["named_graphs"] = [ox.NamedNode(g) for g in step.using_named]
     for seg in segments:
         graph = _graph_name(seg.graph if seg.graph is not None else step.with_graph)
-        query = f"{step.prologue}CONSTRUCT {{ {seg.text}\n}} WHERE {step.where}"
         try:
-            triples = list(store.query(query, **options))
+            triples = list(store.query(_template_query(step, seg), **options))
         except SyntaxError as exc:
             raise UpdateRefused(f"The update could not be read: {exc}") from None
         except (RuntimeError, OSError) as exc:

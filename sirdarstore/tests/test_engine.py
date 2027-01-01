@@ -541,6 +541,109 @@ def test_a_reader_never_sees_a_write_half_applied():
     assert not any(name.endswith("/building") for name in graphs)
 
 
+def test_the_statements_move_to_a_new_store_when_as_many_have_gone(tmp_path, monkeypatch):
+    monkeypatch.setattr("sirdarstore.engine.WORN", 100)
+    engine = make(tmp_path)
+    seed(engine)
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{NORTH}> {{ ex:north-o1 ex:note [ ex:says 'one' ] , [ ex:says 'two' ] }}
+        GRAPH <urn:t:emptied> {{ ex:a ex:b ex:c }} }}""")
+    engine.update(PRE + f"DELETE DATA {{ GRAPH <urn:t:emptied> {{ ex:a ex:b ex:c }} }}")
+    before, graphs, first = set(engine.store), {g.value for g in engine.store.named_graphs()}, engine.store
+    half_read = engine.store.quads_for_pattern(None, None, None, ox.NamedNode(NORTH))
+    begun = [next(half_read)]
+    stores = {id(first): first}  # held here, so that no two have the same id
+    for n in range(60):
+        order = f"ex:extra{n} a ex:Apples ; ex:placedOn ex:north-d1"
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {order} }} }}")
+        engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ {order} }} }}")
+        stores[id(engine.store)] = engine.store
+        assert engine._gone < max(100, len(engine.store)) + 20
+    assert len(stores) > 2  # again and again
+    assert set(engine.store) == before and {g.value for g in engine.store.named_graphs()} == graphs
+    assert {*begun, *half_read} == {q for q in before if q.graph_name == ox.NamedNode(NORTH)}  # a read ends where it began
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+    # the journal names the blank nodes as the new store does
+    engine.update(PRE + f"DELETE WHERE {{ GRAPH <{NORTH}> {{ ?s ex:note ?n . ?n ex:says 'one' }} }}")
+    left = set(engine.store)
+    assert len(left) == len(before) - 2
+    engine.close()
+    again = make(tmp_path)
+    assert set(again.store) == left
+    again.close()
+
+
+def test_a_write_does_not_count_the_statements_of_the_store(monkeypatch):
+    # Counting walks the whole store, which would cost more than a small write does.
+    monkeypatch.setattr("sirdarstore.engine.WORN", 20)
+    engine = make()
+    orders = " . ".join(f"ex:o{n} ex:note {n}" for n in range(5000))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
+    counted = []
+    monkeypatch.setattr("sirdarstore.engine.len", lambda of: counted.append(1) or len(of) if isinstance(of, ox.Store)
+                        else len(of), raising=False)
+    for n in range(300):
+        engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ ex:o{n} ex:note {n} }} }}")
+    assert 1 <= len(counted) <= 5
+
+
+def test_a_journal_of_many_removals_leaves_a_new_store(tmp_path, monkeypatch):
+    engine = make(tmp_path)
+    seed(engine)
+    for n in range(30):
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:extra{n} a ex:Apples }} }}")
+        engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ ex:extra{n} a ex:Apples }} }}")
+    held = set(engine.store)
+    engine.close()
+    monkeypatch.setattr("sirdarstore.engine.WORN", 50)
+    again = make(tmp_path)
+    assert again._gone == 0 and set(again.store) == held
+    again.close()
+
+
+def test_a_copy_that_fails_leaves_the_store_as_it_was(tmp_path, monkeypatch):
+    monkeypatch.setattr("sirdarstore.engine.WORN", 1)
+    engine = make(tmp_path)
+    seed(engine)
+    monkeypatch.setattr("sirdarstore.engine.COPIED", -1)  # no slice has that size: the copy raises
+    store, size = engine.store, len(engine.store)
+    for n in range(40):
+        engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ ex:extra{n} a ex:Apples }} }}")
+        assert engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ ex:extra{n} a ex:Apples }} }}").removed == 1
+    assert engine.store is store and len(store) == size and engine.broken is None
+    monkeypatch.undo()
+    engine.close()
+
+
+def test_a_reader_sees_the_same_while_the_statements_move(monkeypatch):
+    monkeypatch.setattr("sirdarstore.engine.WORN", 1)
+    monkeypatch.setattr("sirdarstore.engine.COPIED", 50)
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit }} }}")
+    orders = " . ".join(f"ex:o{n} a ex:Apples" for n in range(1500))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
+    extra = " . ".join(f"ex:extra{n} a ex:Apples" for n in range(600))
+    seen, stores, stop = set(), {}, threading.Event()
+
+    def read() -> None:
+        while not stop.is_set():
+            seen.add(count(engine, "?order a ex:Apples , ex:Fruit", north_view()))
+
+    readers = [threading.Thread(target=read) for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    try:
+        for _ in range(12):
+            engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {extra} }} }}")
+            engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ {extra} }} }}")
+            stores[id(engine.store)] = engine.store
+    finally:
+        stop.set()
+        for reader in readers:
+            reader.join()
+    assert len(stores) > 2
+    assert seen == {1500, 2100}
+
+
 def test_a_reader_never_sees_a_write_to_two_graphs_half_applied():
     # One write to two graphs: the first is derived in full, the second only where the write touches it.
     import threading

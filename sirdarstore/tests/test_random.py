@@ -52,10 +52,12 @@ def statement(r: random.Random, equality: bool) -> str:
 
 
 @pytest.mark.parametrize("kinds", [[k for k in AXIOMS if k not in ("fp", "ifp")], EQUALITY, LINKS], ids=["all", "equality", "links"])
-def test_every_write_leaves_what_a_full_derivation_gives(kinds):
+def test_every_write_leaves_what_a_full_derivation_gives(kinds, monkeypatch):
     equality = kinds is EQUALITY
     for seed in range(40):
         r = random.Random(seed)
+        # In every third one the statements are copied to a new store over and over.
+        monkeypatch.setattr("sirdarstore.engine.WORN", 1 if seed % 3 == 0 else 20_000)
         engine = Engine(Settings(schema_graphs=[SCHEMA], inference=[Inference("urn:t:data:")],
                                  reasoning=Reasoning(rdfs=True, owl_rl=True, equality=equality)))
         engine.open()

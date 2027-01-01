@@ -13,7 +13,8 @@ The configuration (TOML), every key optional:
     schema_derived_graph = "urn:example:ontology/inferred"   # what follows from the schema alone; this is the default
     query_timeout_s = 30           # a query is answered 503 after this; a request may ask for less
     hard_timeout_s = 120           # a query still running after this ends the worker
-    focus_limit = 5000
+    focus_limit = 5000             # a write that touches more nodes derives its whole graph again;
+                                   # left out: a quarter of the graph's subjects, from 5,000 to 20,000
     checkpoint_mb = 32             # the journal size at which a snapshot is written
     max_body_mb = 64               # the largest request body
     allow_service = false          # true: queries may use SPARQL SERVICE (the store then calls other servers)
@@ -65,7 +66,7 @@ def load_config(path: Path) -> dict:
             schema_graphs=list(doc.get("schema_graphs", [])),
             schema_derived_graph=str(doc.get("schema_derived_graph", "")),
             inference=[Inference(i["graph_prefix"], i.get("derived_suffix", "/inferred")) for i in doc.get("inference", [])],
-            focus_limit=int(doc.get("focus_limit", 5000)),
+            focus_limit=int(doc["focus_limit"]) if "focus_limit" in doc else None,
             checkpoint_bytes=int(float(doc.get("checkpoint_mb", 32)) * 1024 * 1024),
             allow_service=bool(doc.get("allow_service", False)),
             reasoning=Reasoning(rdfs=bool(reasoning.get("rdfs", False)), owl_rl=bool(reasoning.get("owl_rl", False)),

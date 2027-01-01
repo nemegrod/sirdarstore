@@ -38,13 +38,23 @@ needs    the predicates the rule reads (None: any).
 inverse  predicates it reads with the focus as object.
 reach    a property path from a focus to the other nodes whose statements it
          reads; `reads` are the predicates it reads there (None: as `needs`).
+own      the predicates it reads with the focus as subject (None: as `needs`).
+gives    the predicates it concludes (None: any).
+links    for a rule that concludes one statement from one, between the same two
+         nodes: (premise, conclusion, whether the nodes change places).
+types    for rdfs2 and rdfs3: (property, the class it gives its subject or its object).
 sig      what it read from the schema, so that a change there is noticed.
+
+Most of what such rules conclude depends on the stated facts between two nodes
+and on nothing else. `split` takes that part out of the rules as `Links`, which the
+engine settles by looking at the two nodes. A node with many links is then not
+derived again for each of them.
 """
 
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import pyoxigraph as ox
@@ -125,6 +135,10 @@ class Rule:
     reach: str = ""
     reads: Optional[frozenset] = None
     sig: str = ""
+    own: Optional[frozenset] = None
+    gives: Optional[frozenset] = None
+    links: tuple = ()
+    types: tuple = ()
 
     def query(self, foci: Optional[list[str]] = None) -> str:
         values = "" if foci is None else "VALUES ?focus { " + " ".join(f"<{iri}>" for iri in foci) + " } "
@@ -133,6 +147,35 @@ class Rule:
     def reads_there(self, predicate: str) -> bool:
         reads = self.needs if self.reads is None else self.reads
         return reads is None or predicate in reads
+
+    def reads_own(self, predicate: str) -> bool:
+        reads = self.needs if self.own is None else self.own
+        return reads is None or predicate in reads
+
+
+@dataclass(frozen=True)
+class Links:
+    """What follows from the facts between two nodes, for the predicates that nothing else concludes."""
+    gives: frozenset = frozenset()  # the predicates that are concluded here and nowhere else
+    follows: dict = field(default_factory=dict)  # premise -> ((conclusion, whether the nodes change places), ...)
+
+    def touched(self, predicate: str) -> bool:
+        return predicate in self.follows or predicate in self.gives
+
+    def conclude(self, subject, predicate: str, object) -> set[tuple]:
+        """The statements (subject, predicate, object) that follow from one fact."""
+        out: set[tuple] = set()
+        todo = [(subject, predicate, object)]
+        while todo:
+            s, p, o = todo.pop()
+            for conclusion, swap in self.follows.get(p, ()):
+                if swap and isinstance(o, ox.Literal):
+                    continue
+                statement = (o, conclusion, s) if swap else (s, conclusion, o)
+                if statement not in out:
+                    out.add(statement)
+                    todo.append(statement)
+        return out
 
 
 class _Schema:
@@ -176,49 +219,61 @@ def _alt(paths) -> str:
 
 
 def _generic(name, schema, variables, pattern, template, body, *, needs=None, extra=(), inverse=False, reach=None,
-             reads=None):
-    """A rule that joins the schema in its own query; active when the schema has rows for it."""
+             reads=None, own=None, gives=frozenset({TYPE}), link=None,
+             typed=False):
+    """A rule that joins the schema in its own query; active when the schema has rows for it. `link` is
+    for a rule from ?p to ?q (or ?p itself) between the same two nodes: whether they change places."""
     rows = schema.rows(variables, pattern)
     properties = _iris(rows)
     if not properties:
         return []
     return [Rule(name, template, body, needs=frozenset(needs) if needs is not None else properties | frozenset(extra),
                  inverse=properties if inverse else frozenset(), reach=reach(properties) if reach else "",
-                 reads=reads, sig=_sig(rows))]
+                 reads=reads, sig=_sig(rows), own=own, gives=gives if link is None else _iris(rows, -1),
+                 links=() if link is None else tuple((r[0].value, r[-1].value, link) for r in rows
+                                                     if all(isinstance(t, ox.NamedNode) for t in r)),
+                 types=tuple((r[0].value, r[1]) for r in rows if isinstance(r[0], ox.NamedNode)) if typed else ())]
 
 
 def _build(name: str, s: _Schema) -> list[Rule]:
     if name == "rdfs5":
-        return [Rule(name, f"?focus {SP} ?r", f"?focus {SP}/{SP}+ ?r", needs=frozenset({SUB_PROPERTY}), reach=f"{SP}+")]
+        return [Rule(name, f"?focus {SP} ?r", f"?focus {SP}/{SP}+ ?r", needs=frozenset({SUB_PROPERTY}), reach=f"{SP}+",
+                     gives=frozenset({SUB_PROPERTY}))]
     if name == "rdfs11":
-        return [Rule(name, f"?focus {SC} ?e", f"?focus {SC}/{SC}+ ?e", needs=frozenset({SUB_CLASS}), reach=f"{SC}+")]
+        return [Rule(name, f"?focus {SC} ?e", f"?focus {SC}/{SC}+ ?e", needs=frozenset({SUB_CLASS}), reach=f"{SC}+",
+                     gives=frozenset({SUB_CLASS}))]
     if name == "rdfs7":
         return _generic(name, s, "?p ?q", f"?p {SP}+ ?q . FILTER(?p != ?q)", "?focus ?q ?o",
-                        f"?focus ?p ?o . ?p {SP}+ ?q . FILTER(?p != ?q)")
+                        f"?focus ?p ?o . ?p {SP}+ ?q . FILTER(?p != ?q)", link=False)
     if name == "rdfs2":
-        return _generic(name, s, "?p ?c", f"?p <{DOMAIN}> ?c", f"?focus {T} ?c", f"?focus ?p ?o . ?p <{DOMAIN}> ?c")
+        return _generic(name, s, "?p ?c", f"?p <{DOMAIN}> ?c", f"?focus {T} ?c", f"?focus ?p ?o . ?p <{DOMAIN}> ?c",
+                        typed=True)
     if name == "rdfs3":
         return _generic(name, s, "?p ?c", f"?p <{RANGE}> ?c", f"?focus {T} ?c",
-                        f"?s ?p ?focus . ?p <{RANGE}> ?c . FILTER(!isLiteral(?focus))", inverse=True)
+                        f"?s ?p ?focus . ?p <{RANGE}> ?c . FILTER(!isLiteral(?focus))", inverse=True, own=frozenset(),
+                        typed=True)
     if name == "rdfs9":
         return [Rule(name, f"?focus {T} ?d", f"?focus {T} ?c . ?c {SC}+ ?d", needs=frozenset({TYPE, SUB_CLASS}),
-                     reach=f"{T}/{SC}*")]
+                     reach=f"{T}/{SC}*", gives=frozenset({TYPE}))]
     if name == "prp-eqp":
         eq = _owl("equivalentProperty")
-        return _generic(name, s, "?p ?q", f"?p ({eq}|^{eq}) ?q", "?focus ?q ?o", f"?focus ?p ?o . ?p ({eq}|^{eq}) ?q")
+        return _generic(name, s, "?p ?q", f"?p ({eq}|^{eq}) ?q", "?focus ?q ?o", f"?focus ?p ?o . ?p ({eq}|^{eq}) ?q",
+                        link=False)
     if name == "prp-inv":
         inv = _owl("inverseOf")
         return _generic(name, s, "?p ?q", f"?p ({inv}|^{inv}) ?q . FILTER(isIRI(?p) && isIRI(?q))", "?focus ?q ?x",
-                        f"?x ?p ?focus . ?p ({inv}|^{inv}) ?q . FILTER(!isLiteral(?focus))", inverse=True)
+                        f"?x ?p ?focus . ?p ({inv}|^{inv}) ?q . FILTER(!isLiteral(?focus))", inverse=True,
+                        own=frozenset(), link=True)
     if name == "prp-symp":
         sym = _owl("SymmetricProperty")
         return _generic(name, s, "?p", f"?p {T} {sym}", "?focus ?p ?x",
-                        f"?x ?p ?focus . ?p {T} {sym} . FILTER(!isLiteral(?focus))", inverse=True)
+                        f"?x ?p ?focus . ?p {T} {sym} . FILTER(!isLiteral(?focus))", inverse=True,
+                        own=frozenset(), link=True)
     if name == "prp-trp":
         rules = []
         for (p,) in s.rows("?p", f"?p {T} {_owl('TransitiveProperty')} . FILTER(isIRI(?p))"):
             rules.append(Rule(f"{name} {p.value}", f"?focus <{p.value}> ?o", f"?focus <{p.value}>/<{p.value}>+ ?o",
-                              needs=frozenset({p.value}), reach=f"<{p.value}>+"))
+                              needs=frozenset({p.value}), reach=f"<{p.value}>+", gives=frozenset({p.value})))
         return rules
     if name == "prp-spo2":
         rules = []
@@ -243,18 +298,19 @@ def _build(name: str, s: _Schema) -> list[Rule]:
                 reach = step if reach is None else f"{step}/({reach})?"
             rules.append(Rule(f"{name} {p.value} {' '.join(steps)}", f"?focus <{p.value}> ?o",
                               f"?focus {'/'.join(steps)} ?o", needs=frozenset(needs), inverse=frozenset(inverse),
-                              reach=reach))
+                              reach=reach, gives=frozenset({p.value}),
+                              own=frozenset() if steps[0].startswith("^") else frozenset({steps[0][1:-1]})))
         return rules
     if name == "cax-eqc":
         eq = _owl("equivalentClass")
         rows = s.rows("?c ?d", f"?c ({eq}|^{eq}) ?d")
         return [Rule(name, f"?focus {T} ?d", f"?focus {T} ?c . ?c ({eq}|^{eq}) ?d", needs=frozenset({TYPE}),
-                     sig=_sig(rows))] if rows else []
+                     gives=frozenset({TYPE}), sig=_sig(rows))] if rows else []
     restriction = f"?c {_owl('onProperty')} ?p"
     if name == "cls-hv1":
         rows = s.rows("?c ?p ?v", f"?c {_owl('hasValue')} ?v . {restriction}")
         return [Rule(name, "?focus ?p ?v", f"?focus {T} ?c . ?c {_owl('hasValue')} ?v . {restriction}",
-                     needs=frozenset({TYPE}), sig=_sig(rows))] if rows else []
+                     needs=frozenset({TYPE}), gives=_iris(rows, 1), sig=_sig(rows))] if rows else []
     if name == "cls-hv2":
         return _generic(name, s, "?p ?c ?v", f"?c {_owl('hasValue')} ?v . {restriction}", f"?focus {T} ?c",
                         f"?c {_owl('hasValue')} ?v . {restriction} . ?focus ?p ?v")
@@ -270,7 +326,7 @@ def _build(name: str, s: _Schema) -> list[Rule]:
         every = _owl("allValuesFrom")
         return _generic(name, s, "?p ?c ?d", f"?c {every} ?d . {restriction}", f"?focus {T} ?d",
                         f"?c {every} ?d . {restriction} . ?x ?p ?focus ; {T} ?c . FILTER(!isLiteral(?focus))",
-                        extra={TYPE}, inverse=True, reach=lambda ps: _alt(f"^<{p}>" for p in ps))
+                        extra={TYPE}, inverse=True, reach=lambda ps: _alt(f"^<{p}>" for p in ps), own=frozenset())
     members = f"{RE}*/{FI}"
     if name == "cls-int1":
         both = _owl("intersectionOf")
@@ -278,7 +334,7 @@ def _build(name: str, s: _Schema) -> list[Rule]:
         return [Rule(name, f"?focus {T} ?c",
                      f"?c {both} ?l . ?l {FI} ?m1 . ?focus {T} ?m1 . "
                      f"FILTER NOT EXISTS {{ ?l {members} ?m . FILTER NOT EXISTS {{ ?focus {T} ?m }} }}",
-                     needs=frozenset({TYPE}), sig=_sig(rows))] if rows else []
+                     needs=frozenset({TYPE}), gives=frozenset({TYPE}), sig=_sig(rows))] if rows else []
     if name in ("cls-int2", "cls-uni"):
         of = _owl("intersectionOf" if name == "cls-int2" else "unionOf")
         rows = s.rows("?c ?m", f"?c {of}/{members} ?m")
@@ -286,19 +342,20 @@ def _build(name: str, s: _Schema) -> list[Rule]:
             return []
         if name == "cls-int2":
             return [Rule(name, f"?focus {T} ?m", f"?focus {T} ?c . ?c {of}/{members} ?m", needs=frozenset({TYPE}),
-                         sig=_sig(rows))]
+                         gives=frozenset({TYPE}), sig=_sig(rows))]
         return [Rule(name, f"?focus {T} ?c", f"?c {of}/{members} ?m . ?focus {T} ?m", needs=frozenset({TYPE}),
-                     sig=_sig(rows))]
+                     gives=frozenset({TYPE}), sig=_sig(rows))]
     if name == "cls-oo":
         rows = s.rows("?c ?m", f"?c {_owl('oneOf')}/{members} ?m")
         return [Rule(name, f"?focus {T} ?c", f"?c {_owl('oneOf')}/{members} ?focus", needs=frozenset(),
-                     sig=_sig(rows))] if rows else []
+                     gives=frozenset({TYPE}), sig=_sig(rows))] if rows else []
     same = frozenset({SAME})
     if name == "eq-sym":
-        return [Rule(name, f"?focus {SA} ?x", f"?x {SA} ?focus . FILTER(!isLiteral(?focus))", needs=same, inverse=same)]
+        return [Rule(name, f"?focus {SA} ?x", f"?x {SA} ?focus . FILTER(!isLiteral(?focus))", needs=same, inverse=same,
+                     gives=same)]
     if name == "eq-trans":
         return [Rule(name, f"?focus {SA} ?z", f"?focus {SA}/{SA}+ ?z . FILTER(?z != ?focus)", needs=same,
-                     reach=f"{SA}+")]
+                     reach=f"{SA}+", gives=same)]
     if name == "eq-rep-s":
         return [Rule(name, "?focus ?p ?o", f"?s {SA} ?focus . ?s ?p ?o . FILTER(!isLiteral(?focus))", inverse=same,
                      reach=f"^{SA}")]
@@ -309,12 +366,12 @@ def _build(name: str, s: _Schema) -> list[Rule]:
         kind = _owl("FunctionalProperty")
         return _generic(name, s, "?p", f"?p {T} {kind}", f"?focus {SA} ?y",
                         f"?p {T} {kind} . ?x ?p ?focus , ?y . FILTER(?y != ?focus && isIRI(?y) && isIRI(?focus))",
-                        inverse=True, reach=lambda ps: _alt(f"^<{p}>" for p in ps))
+                        inverse=True, reach=lambda ps: _alt(f"^<{p}>" for p in ps), gives=same)
     if name == "prp-ifp":
         kind = _owl("InverseFunctionalProperty")
         return _generic(name, s, "?p", f"?p {T} {kind}", f"?focus {SA} ?y",
                         f"?p {T} {kind} . ?focus ?p ?o . ?y ?p ?o . FILTER(?y != ?focus)", inverse=True,
-                        reach=lambda ps: _alt(f"<{p}>/(^<{p}>)?" for p in ps))
+                        reach=lambda ps: _alt(f"<{p}>/(^<{p}>)?" for p in ps), gives=same)
     raise ReasoningError(f"Unknown rule {name}.")
 
 
@@ -323,6 +380,39 @@ def compile(store: ox.Store, dataset: list[ox.NamedNode], reasoning: Reasoning) 
     schema = _Schema(store, dataset)
     rules = [rule for name in reasoning.names() for rule in _build(name, schema)]
     return rules, hashlib.sha256(repr(rules).encode()).hexdigest()
+
+
+def split(rules: list[Rule]) -> tuple[list[Rule], Links]:
+    """The links, and the rules without them. A predicate is a link's when only the rules from one
+    statement to one conclude it, from predicates that are stated or a link's themselves. It is then
+    never part of a circle. An axiom and rdf:type are left to the rules."""
+    steps = [step for rule in rules for step in rule.links]
+    others = [rule.gives for rule in rules if not rule.links]
+    if not steps or None in others:
+        return rules, Links()
+    ruled = frozenset().union(*others)
+    ruled |= {q for _, q, _ in steps if q == TYPE or q in SCHEMA_PREDICATES or q.startswith(OWL)}
+    while more := {q for p, q, _ in steps if p in ruled and q not in ruled}:
+        ruled |= more
+    follows: dict[str, set] = {}
+    for p, q, swap in steps:
+        if q not in ruled:
+            follows.setdefault(p, set()).add((q, swap))
+    links = Links(frozenset(q for _, q, _ in steps if q not in ruled), {p: tuple(sorted(c)) for p, c in follows.items()})
+    if not links.gives:
+        return rules, links
+    left = []
+    for rule in rules:
+        kept = tuple(step for step in rule.links if step[1] in ruled)
+        if rule.links and kept != rule.links:
+            if not kept:
+                continue
+            premises, conclusions = frozenset(p for p, _, _ in kept), frozenset(q for _, q, _ in kept)
+            only = ", ".join(f"<{q}>" for q in sorted(conclusions))
+            rule = replace(rule, body=f"{rule.body} FILTER({rule.template.split()[1]} IN ({only}))", links=kept, needs=premises,
+                           inverse=premises if rule.inverse else rule.inverse, gives=conclusions)
+        left.append(rule)
+    return left, links
 
 
 def touches_schema(quad: ox.Quad) -> bool:

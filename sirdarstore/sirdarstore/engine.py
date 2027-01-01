@@ -46,7 +46,7 @@ import pyoxigraph as ox
 from . import update as upd
 from . import reasoner
 from .gate import Gate
-from .reasoner import Reasoning, Rule
+from .reasoner import Links, Reasoning, Rule
 
 logger = logging.getLogger("sirdarstore")
 
@@ -600,10 +600,15 @@ class Engine:
         quads = list(quads)
         foci: set[str] = set()
         if stated:
+            concluded = [rule.gives for rule in rules]
+            rules = [rule for rule in rules if not rule.types]  # see `_retyped`
             for quad in quads:
-                if not isinstance(quad.subject, ox.NamedNode):
-                    return None  # a blank node cannot be named in a query
-                foci.add(quad.subject.value)
+                # A rule reads the statement from its subject, or concludes it: what is stated is not derived too.
+                predicate = quad.predicate.value
+                if any(rule.reads_own(predicate) for rule in rules) or any(g is None or predicate in g for g in concluded):
+                    if not isinstance(quad.subject, ox.NamedNode):
+                        return None  # a blank node cannot be named in a query
+                    foci.add(quad.subject.value)
         for rule in rules:
             seeds: set = set()  # the terms a focus may reach along the rule's path
             for quad in quads:
@@ -617,6 +622,8 @@ class Engine:
                         foci.add(quad.object.value)
                     seeds.add(quad.object)  # a path may pass through a literal too
                 if rule.reach and rule.reads_there(predicate):
+                    if isinstance(quad.subject, ox.BlankNode):
+                        return None
                     seeds.add(quad.subject)
             if not rule.reach:
                 continue
@@ -632,20 +639,89 @@ class Engine:
                     return None
         return foci
 
-    def _circle(self, graph: str, rules: list[Rule], members: set[str]) -> Optional[set[str]]:
+    def _settle(self, graph: str, links: Links, quads: Iterable[ox.Quad]) -> tuple[list[ox.Quad], list[ox.Quad]]:
+        """Brings the links between the nodes of `quads`, stated facts that came or went, up to date.
+        Returns (removed, added)."""
+        derived, known = self._target(graph), self._known(graph)
+        pairs = {frozenset((q.subject, q.object)): (q.subject, q.object) for q in quads if links.touched(q.predicate.value)}
+        removed: list[ox.Quad] = []
+        added: list[ox.Quad] = []
+        for a, b in pairs.values():
+            ways = [(a, b)] if a == b or isinstance(b, ox.Literal) else [(a, b), (b, a)]
+            facts = {(s, q.predicate.value, o) for s, o in ways for g in known
+                     for q in self.store.quads_for_pattern(s, None, o, g)}
+            held = {(s, q.predicate.value, o) for s, o in ways for q in self.store.quads_for_pattern(s, None, o, derived)
+                    if q.predicate.value in links.gives}
+            due = set().union(*(links.conclude(*fact) for fact in facts)) - facts
+            removed.extend(ox.Quad(s, ox.NamedNode(p), o, derived) for s, p, o in held - due)
+            added.extend(ox.Quad(s, ox.NamedNode(p), o, derived) for s, p, o in due - held)
+        for quad in removed:
+            self.store.remove(quad)
+        self.store.extend(added)
+        return removed, added
+
+    def _retyped(self, graph: str, rules: list[Rule], links: Links, gone: list[ox.Quad], came: list[ox.Quad]) -> Optional[set[str]]:
+        """The nodes that may get or lose a type by the domain or range of a property in facts that came or
+        went, or None when one cannot be named. A node that has the type already gets nothing from one
+        more fact, and one that another fact gives the type keeps it: a node with many links is not
+        derived again for each."""
+        known, derived = self._known(graph), self._target(graph)
+        foci: set[str] = set()
+        for rule in rules:
+            if not rule.types:
+                continue
+            classes: dict[str, list] = {}
+            properties: dict = {}
+            for predicate, cls in rule.types:
+                classes.setdefault(predicate, []).append(cls)
+                properties.setdefault(cls, []).append(ox.NamedNode(predicate))
+
+            def given(node, cls) -> bool:  # by a fact that is still there: what is ruled may rest on the type itself
+                return any(True for p in properties[cls] for g in (known + [derived] if p.value in links.gives else known)
+                           for _ in (self.store.quads_for_pattern(None, p, node, g) if rule.inverse
+                                     else self.store.quads_for_pattern(node, p, None, g)))
+
+            def held(node, cls) -> bool:
+                return any(ox.Quad(node, ox.NamedNode(reasoner.TYPE), cls, g) in self.store for g in known + [derived])
+
+            for quads, stays in ((gone, given), (came, held)):
+                asked = {(q.object if rule.inverse else q.subject, cls) for q in quads for cls in classes.get(q.predicate.value, ())}
+                for node, cls in asked:
+                    if isinstance(node, ox.Literal) or stays(node, cls):
+                        continue
+                    if isinstance(node, ox.BlankNode):
+                        return None
+                    foci.add(node.value)
+        return foci
+
+    def _ruled(self, graph: str, links: Links, foci: list[str]) -> set[ox.Quad]:
+        """What is derived about `foci`, without the links."""
+        derived = self._target(graph)
+        if not links.gives:
+            return {quad for iri in foci for quad in self.store.quads_for_pattern(ox.NamedNode(iri), None, None, derived)}
+        others = f"FILTER(?p NOT IN ({', '.join(f'<{p}>' for p in sorted(links.gives))}))"
+        found: set[ox.Quad] = set()
+        for at in range(0, len(foci), 200):
+            values = " ".join(f"<{iri}>" for iri in foci[at:at + 200])
+            query = f"CONSTRUCT {{ ?s ?p ?o }} WHERE {{ VALUES ?s {{ {values} }} ?s ?p ?o {others} }}"
+            found.update(ox.Quad(t.subject, t.predicate, t.object, derived)
+                         for t in self.store.query(query, default_graph=[derived]))
+        return found
+
+    def _circle(self, graph: str, rules: list[Rule], links: Links, members: set[str]) -> Optional[set[str]]:
         """The nodes that read `members` and are read by them: after a removal they are derived together,
         so that none of them keeps a statement that only the others' old statements gave. None when
         they cannot be named or are too many.
 
         A node reads another along a rule's `reach`, or through one statement that points at it over
         an `inverse` predicate. That one statement can only hold up something old when it is itself
-        derived, so those steps are followed in the derived graph only.
+        derived, so those steps are followed in the derived graph only. A link never holds up anything old.
 
         Two searches take turns, one over what the members read and one over what reads them. The
         circle lies within both, so the one that ends first settles it: a node with many links is
         walked to all of them only when as much is found on the other side."""
         reach = sorted({f"({rule.reach})" for rule in rules if rule.reach})
-        inverse = sorted({predicate for rule in rules for predicate in rule.inverse})
+        inverse = sorted({predicate for rule in rules for predicate in rule.inverse} - links.gives)
         if not members or not (reach or inverse):
             return set()
         steps = []
@@ -720,8 +796,19 @@ class Engine:
         return change
 
     def _focused_one(self, graph: str, rules: list[Rule], gone: list[ox.Quad], came: list[ox.Quad]):
-        derived = self._target(graph)
+        """The links first, from the stated facts alone. What changed there is then a fact like the others
+        for the rules, which leave the links out."""
+        rules, links = reasoner.split(rules)
+        cut, tied = self._settle(graph, links, gone + came) if links.gives else ([], [])
+        change = self._ruled_one(graph, rules, links, gone + cut, came + tied)
+        if change is None:
+            for quad in tied:
+                self.store.remove(quad)
+            self.store.extend(cut)
+            return None
+        return cut + change[0], tied + change[1]
 
+    def _ruled_one(self, graph: str, rules: list[Rule], links: Links, gone: list[ox.Quad], came: list[ox.Quad]):
         def look(fn):
             # The statements just removed are put back while we look for who read them.
             self.store.extend(gone)
@@ -734,18 +821,20 @@ class Engine:
         foci: set[str] = set()
         before: set[ox.Quad] = set()  # what the foci had derived when the write came
         now: set[ox.Quad] = set()  # what they have derived at this point
-        fresh = look(lambda: self._readers(graph, rules, gone + came, stated=True))
+        fresh = self._retyped(graph, rules, links, gone, came)
+        if fresh is not None:
+            readers = look(lambda: self._readers(graph, rules, gone + came, stated=True))
+            fresh = None if readers is None else fresh | readers
         while True:
             if fresh is not None and gone:
-                circle = look(lambda: self._circle(graph, rules, fresh))
+                circle = look(lambda: self._circle(graph, rules, links, fresh))
                 fresh = None if circle is None else fresh | circle
             if fresh is None or self._too_many(graph, len(foci | fresh)):
                 for quad in now:
                     self.store.remove(quad)
                 self.store.extend(before)
                 return None
-            for iri in fresh - foci:
-                before.update(self.store.quads_for_pattern(ox.NamedNode(iri), None, None, derived))
+            before |= self._ruled(graph, links, sorted(fresh - foci))
             foci |= fresh
             for quad in before | now:
                 self.store.remove(quad)

@@ -103,16 +103,16 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-Sixty-two tests: the update forms, and the ones that are refused, inference per graph from the
+Sixty-five tests: the update forms, and the ones that are refused, inference per graph from the
 ontology's axioms, writes followed and equal to a full derivation, removals among nodes that hold
-each other up, a removal beside a node with many links, a write that removes and adds, random
-ontologies with random writes checked against a full derivation, the rule sets switched by
-themselves, an axiom in a data graph of its own, an axiom that is itself derived, values written
-another way than the store keeps them, service calls however they are written, individuals in a
-schema graph, a reader during writes and during a full derivation, the equality rules, the store
-back from disk, blank nodes over a restart, a damaged journal, a journal record that could not be
-written, a changed configuration, the HTTP protocol with malformed requests, the time limit, and
-the watchdog restart with the data intact.
+each other up, links to and removals beside a node that has many, a type that another fact still
+gives, a write that removes and adds, random ontologies with random writes checked against a full
+derivation, the rule sets switched by themselves, an axiom in a data graph of its own, an axiom
+that is itself derived, values written another way than the store keeps them, service calls
+however they are written, individuals in a schema graph, a reader during writes and during a full
+derivation, the equality rules, the store back from disk, blank nodes over a restart, a damaged
+journal, a journal record that could not be written, a changed configuration, the HTTP protocol
+with malformed requests, the time limit, and the watchdog restart with the data intact.
 
 ## Measured
 
@@ -174,9 +174,11 @@ do not need, Q1 took 76 ms and Q6 333 ms.
 - `focus_limit` is a quarter of the graph's subjects, at least 5,000 and at most 20,000, unless it
   is set. Under it a write that touches many nodes is seen whole, and reads wait for it: seconds,
   for thousands of nodes. Set it lower if reads may not wait that long.
-- A write that links a node derives all that follows about that node again, so adding or removing
-  one link of a node that has 10,000 takes a few tenths of a second when an inverse gives the
-  links back.
+- A link to or from a node that has many costs no more than one of a node that has few, as long as
+  the ontology says no more about its property than sub properties, equivalents, inverses,
+  symmetry, a domain and a range. When a chain starts with the property or it is transitive, all
+  that follows about the node is derived again, which takes tenths of a second at 10,000 links.
+  With the equality rules on that goes for every property.
 - A read that is started while a write is being applied waits for it, tens of milliseconds for
   an ordinary write. A read that had to be started again twice because writes kept coming makes
   the next write wait until it has been started.

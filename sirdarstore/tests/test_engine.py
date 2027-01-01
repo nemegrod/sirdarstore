@@ -5,6 +5,7 @@ import re
 import sys
 import threading
 
+import pyoxigraph as ox
 import pytest
 
 from sirdarstore import (Engine, Inference, Reasoning, ReasoningError, Settings, StoreError, UpdateRefused,
@@ -252,6 +253,58 @@ def test_a_removal_beside_a_node_with_many_links_follows_the_nodes_it_touches():
     assert all(diff == [0, 0] for diff in engine.verify().values())
 
 
+def test_a_link_to_a_node_with_many_does_not_derive_that_node_again(monkeypatch):
+    engine = make()
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:orderedBy owl:inverseOf ex:hasOrder ; rdfs:subPropertyOf ex:involves .
+        ex:near a owl:SymmetricProperty . ex:Apples rdfs:subClassOf ex:Fruit }} }}""")
+    g = f"GRAPH <{NORTH}>"
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:shop a ex:Apples ; " + "; ".join(f"ex:hasOrder ex:o{n}" for n in range(50)) + " } }")
+    derived, real = [], engine._fixpoint
+    monkeypatch.setattr(engine, "_fixpoint", lambda graph, rules, foci, into=None:
+                        derived.extend(foci or []) or real(graph, rules, foci, into))
+
+    def write(text: str, links: int) -> None:
+        derived.clear()
+        assert not engine.update(PRE + text).full_recompute
+        assert "http://example.org/shop" not in derived
+        assert count(engine, "?o ex:involves ex:shop", north_view()) == links
+        rows = list(engine.store.query(PRE + "SELECT ?o ?p ?x WHERE { ?o ?p ?x . FILTER(?p IN (ex:hasOrder, ex:orderedBy)) }",
+                                       default_graph=[ox.NamedNode(NORTH), ox.NamedNode(NORTH + "/inferred")]))
+        assert len(rows) == 2 * links  # both directions, and none of them both stated and derived
+        assert all(diff == [0, 0] for diff in engine.verify().values())
+
+    write(f"INSERT DATA {{ {g} {{ ex:new a ex:Apples . ex:shop ex:hasOrder ex:new }} }}", 51)
+    assert derived == ["http://example.org/new"]
+    write(f"INSERT DATA {{ {g} {{ ex:new ex:orderedBy ex:shop }} }}", 51)  # the other direction is stated too,
+    write(f"DELETE DATA {{ {g} {{ ex:shop ex:hasOrder ex:new }} }}", 51)  # and holds the link alone,
+    write(f"DELETE DATA {{ {g} {{ ex:new ex:orderedBy ex:shop }} }}", 50)  # until it goes as well
+    write(f"INSERT DATA {{ {g} {{ ex:shop ex:hasOrder _:b }} }}", 51)  # a node without a name
+    write(f"DELETE WHERE {{ {g} {{ ex:shop ex:hasOrder ?o }} }}", 0)
+    write(f"INSERT DATA {{ {g} {{ ex:shop ex:near ex:shop , ex:o1 }} }} ; DELETE DATA {{ {g} {{ ex:shop ex:near ex:o1 }} }}", 0)
+    assert count(engine, "?a ex:near ?b", north_view()) == 1
+
+
+def test_a_node_keeps_the_type_that_another_fact_gives_it(monkeypatch):
+    engine = make()
+    engine.update(PRE + f"""INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:hasOrder rdfs:domain ex:Shop ; rdfs:range ex:Order .
+        ex:Shop rdfs:subClassOf ex:Place . ex:Place owl:equivalentClass ex:Spot }} }}""")
+    derived, real = [], engine._fixpoint
+    monkeypatch.setattr(engine, "_fixpoint", lambda graph, rules, foci, into=None:
+                        derived.extend(foci or []) or real(graph, rules, foci, into))
+    g = f"GRAPH <{NORTH}>"
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ ex:shop ex:hasOrder ex:o1 , ex:o2 . ex:other ex:hasOrder ex:o2 }} }}")
+    for text, again, types in (
+            ("INSERT DATA { %s { ex:shop ex:hasOrder ex:o3 } }", ["o3"], 3),
+            ("DELETE DATA { %s { ex:shop ex:hasOrder ex:o2 } }", [], 3),  # o2 is still an order of the other shop
+            ("DELETE DATA { %s { ex:shop ex:hasOrder ex:o3 } }", ["o3"], 3),
+            ("DELETE DATA { %s { ex:shop ex:hasOrder ex:o1 } }", ["o1", "shop"], 0)):
+        derived.clear()
+        assert not engine.update(PRE + text % g).full_recompute
+        assert sorted({iri.rsplit("/", 1)[1] for iri in derived}) == again
+        assert count(engine, "ex:shop a ?type", north_view()) == types
+        assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
 def test_a_search_that_is_given_up_ends_in_its_own_thread(monkeypatch):
     # A query of pyoxigraph that is let go in another thread than its own can end the process.
     lost = []
@@ -457,7 +510,8 @@ def test_blank_nodes_keep_their_names_over_a_restart(tmp_path):
 def test_a_reader_never_sees_a_write_half_applied():
     import threading
     engine = make()
-    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit }} }}")
+    # A rule reads the notes, so that a write of them derives its orders again, and nothing follows from them.
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit . ex:text owl:propertyChainAxiom ( ex:note ex:in ) }} }}")
     orders = " . ".join(f"ex:o{n} a ex:Apples" for n in range(1500))
     engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
     notes = " . ".join(f"ex:o{n} ex:note 'n'" for n in range(1200))
@@ -491,7 +545,8 @@ def test_a_reader_never_sees_a_write_to_two_graphs_half_applied():
     # One write to two graphs: the first is derived in full, the second only where the write touches it.
     import threading
     engine = make()
-    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit }} }}")
+    # A rule reads the notes, so that a write of them derives its orders again, and nothing follows from them.
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:Apples rdfs:subClassOf ex:Fruit . ex:text owl:propertyChainAxiom ( ex:note ex:in ) }} }}")
     orders = " . ".join(f"ex:o{n} a ex:Apples" for n in range(1500))
     engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {orders} }} }}")
     notes = " . ".join(f"ex:o{n} ex:note 'n'" for n in range(1200))
@@ -507,9 +562,9 @@ def test_a_reader_never_sees_a_write_to_two_graphs_half_applied():
     try:
         for n in range(2):
             other = f"urn:t:shop:other{n}"  # the first write to a graph derives the whole of it, and so does a blank node
-            result = engine.update(PRE + f"INSERT DATA {{ GRAPH <{other}> {{ _:b ex:name 'n' }} GRAPH <{NORTH}> {{ {notes} }} }}")
+            result = engine.update(PRE + f"INSERT DATA {{ GRAPH <{other}> {{ _:b ex:note 'n' }} GRAPH <{NORTH}> {{ {notes} }} }}")
             assert result.full_recompute == [other]
-            result = engine.update(PRE + f"DELETE WHERE {{ GRAPH <{other}> {{ ?s ex:name ?o }} }} ; "
+            result = engine.update(PRE + f"DELETE WHERE {{ GRAPH <{other}> {{ ?s ex:note ?o }} }} ; "
                                          f"DELETE DATA {{ GRAPH <{NORTH}> {{ {notes} }} }}")
             assert result.full_recompute == [other]
     finally:

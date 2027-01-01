@@ -35,6 +35,7 @@ AXIOMS = {
     "ifp": lambda r: f"{r.choice(P)} a owl:InverseFunctionalProperty",
 }
 EQUALITY = ["fp", "ifp", "sp", "inv", "sym", "trans", "sc"]
+LINKS = ["inv", "inv", "sym", "sp", "sp", "eqp", "dom", "chain"]  # what follows between two nodes, and a little beside it
 
 
 def statement(r: random.Random, equality: bool) -> str:
@@ -50,9 +51,9 @@ def statement(r: random.Random, equality: bool) -> str:
     return f"{r.choice(I)} owl:sameAs {r.choice(I)}" if equality else f"{r.choice(I)} {r.choice(P)} {r.choice(I)}"
 
 
-@pytest.mark.parametrize("equality", [False, True])
-def test_every_write_leaves_what_a_full_derivation_gives(equality):
-    kinds = EQUALITY if equality else [k for k in AXIOMS if k not in ("fp", "ifp")]
+@pytest.mark.parametrize("kinds", [[k for k in AXIOMS if k not in ("fp", "ifp")], EQUALITY, LINKS], ids=["all", "equality", "links"])
+def test_every_write_leaves_what_a_full_derivation_gives(kinds):
+    equality = kinds is EQUALITY
     for seed in range(40):
         r = random.Random(seed)
         engine = Engine(Settings(schema_graphs=[SCHEMA], inference=[Inference("urn:t:data:")],

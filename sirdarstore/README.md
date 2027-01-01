@@ -103,16 +103,17 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-Sixty-five tests: the update forms, and the ones that are refused, inference per graph from the
+Seventy tests: the update forms, and the ones that are refused, inference per graph from the
 ontology's axioms, writes followed and equal to a full derivation, removals among nodes that hold
 each other up, links to and removals beside a node that has many, a type that another fact still
 gives, a write that removes and adds, random ontologies with random writes checked against a full
 derivation, the rule sets switched by themselves, an axiom in a data graph of its own, an axiom
 that is itself derived, values written another way than the store keeps them, service calls
 however they are written, individuals in a schema graph, a reader during writes and during a full
-derivation, the equality rules, the store back from disk, blank nodes over a restart, a damaged
-journal, a journal record that could not be written, a changed configuration, the HTTP protocol
-with malformed requests, the time limit, and the watchdog restart with the data intact.
+derivation, the equality rules, the statements moved to a new store and a move that fails, the
+store back from disk, blank nodes over a restart, a damaged journal, a journal record that could
+not be written, a changed configuration, the HTTP protocol with malformed requests, the time
+limit, and the watchdog restart with the data intact.
 
 ## Measured
 
@@ -171,6 +172,12 @@ do not need, Q1 took 76 ms and Q6 333 ms.
   data graph that changes the rules, more nodes touched than `focus_limit`). Its statements are
   seen before what follows from them, and after a schema change the data graphs follow one at a
   time. Each derived graph still changes in one step.
+- Oxigraph's store in memory keeps what was removed from it, which makes reads slower and takes
+  memory. When as many statements have gone as there are left, and at least 20,000, the write that
+  reached that point copies the live ones to a new store: 0.2 s at 63,000 statements, 1 s at
+  205,000. Writes wait for it and it takes memory for a second store meanwhile. Reads go on, but
+  for the moment the old store is let go (0.04 s and 0.16 s). A program that runs the engine in
+  its own process must therefore not hold on to `engine.store`.
 - `focus_limit` is a quarter of the graph's subjects, at least 5,000 and at most 20,000, unless it
   is set. Under it a write that touches many nodes is seen whole, and reads wait for it: seconds,
   for thousands of nodes. Set it lower if reads may not wait that long.

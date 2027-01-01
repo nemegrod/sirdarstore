@@ -24,6 +24,10 @@ derived graph, which takes time, so reads go on meanwhile and see the written
 statements before what follows from them; what differs is then written in one
 step, so a reader sees the old derived graph or the new one and nothing in
 between.
+
+Age. Oxigraph's store in memory keeps what was removed from it, and walks past
+it in every later read. When as many statements have gone as there are left,
+the write that reached that point copies the live ones to a new store.
 """
 
 from __future__ import annotations
@@ -59,6 +63,8 @@ NO_SERVICE = "SERVICE is switched off in this store, or the query, which holds t
 BUILDING = "/building"  # a derived graph is built in <derived graph>/building before it is swapped in
 FEW, MANY = 5_000, 20_000  # the bounds of the limit that the store sets itself, see `Settings.focus_limit`
 SLICE = 100  # the rows a search walks before the other one has its turn
+WORN = 20_000  # fewer removed statements than this are never worth a new store, see `Engine._renew`
+COPIED = 500  # the statements copied at a time: reads go on between two lots
 
 
 class StoreError(RuntimeError):
@@ -173,7 +179,9 @@ class Engine:
         if settings.schema_derived_graph in settings.schema_graphs or settings.schema_derived_graph.endswith(BUILDING):
             raise StoreError("The schema's derived graph must be a graph of its own.")
         self._compiled: dict[str, tuple[list[Rule], str]] = {}  # the rules of each data graph
-        self.store = ox.Store()
+        self.store = ox.Store()  # replaced by `_renew`: do not hold on to it
+        self._gone = 0  # the statements removed from the store since it was new
+        self._count_at = WORN  # as many gone as this, and `_renew` counts what is left
         self.seq = 0
         self._write_lock = threading.Lock()
         self._lock_fd: Optional[int] = None
@@ -256,6 +264,8 @@ class Engine:
             if replayed:
                 with self._write_lock:
                     self._checkpoint()
+        with self._write_lock:
+            self._renew()
 
     def close(self) -> None:
         for fd in (self._journal_fd, self._lock_fd):
@@ -290,6 +300,7 @@ class Engine:
                 raise StoreError(f"The journal {path} has a gap before record {record['seq']}.")
             for quad in _parse_nquads(record["d"]):
                 self.store.remove(quad)
+                self._gone += 1
             self.store.extend(_parse_nquads(record["a"]))
             self.seq = record["seq"]
             records += 1
@@ -345,6 +356,37 @@ class Engine:
     def checkpoint(self) -> None:
         with self._write_lock:
             self._checkpoint()
+
+    def _renew(self) -> None:
+        """Copies the statements to a new store when as many have gone as there are left. Reads go on in
+        the old one meanwhile, and one that was started there ends there; writes wait."""
+        if self._gone < self._count_at:
+            return
+        left = len(self.store)  # walks the whole store, so not in every write
+        if self._gone < left:
+            # A removal brings the two numbers closer by two at most: before this they cannot meet.
+            self._count_at = self._gone + max(WORN // 20, (left - self._gone) // 2)
+            return
+        gone, self._gone, self._count_at = self._gone, 0, WORN
+        started = time.perf_counter()
+        new, rows = ox.Store(), iter(self.store)  # not a dump and a load: that gives blank nodes new names
+        try:
+            while part := list(itertools.islice(rows, COPIED)):
+                new.extend(part)
+            for name in self.store.named_graphs():  # the empty ones too
+                new.add_graph(name)
+        except Exception:  # the write is saved and the old store is whole: try again when as many more have gone
+            logger.exception("the store could not be copied to a new one")
+            return
+        finally:
+            del rows  # in this thread, see `_Search.close`
+        old = self.store
+        self._gate.close()
+        self.store = new
+        self._gate.open()
+        del old  # takes its time, so not while the gate is closed
+        logger.info("store copied to a new one: %d quads, %d had gone, %d ms", len(new), gone,
+                    (time.perf_counter() - started) * 1000)
 
     # ---- reads ----------------------------------------------------------
 
@@ -462,6 +504,7 @@ class Engine:
                         if quad in keep or quad not in self.store:
                             continue
                         self.store.remove(quad)
+                        self._gone += 1
                         if quad in net_added:
                             del net_added[quad]
                         else:
@@ -494,11 +537,14 @@ class Engine:
                 return result
             result.seq = self.seq
             result.derived_removed, result.derived_added = len(derived_removed), len(derived_added)
+            self._gone += len(derived_removed)
             if self._journal_fd is not None and os.fstat(self._journal_fd).st_size > self.settings.checkpoint_bytes:
                 self._checkpoint()
+            self._renew()
             return result
 
     def _undo(self, removed, added) -> None:
+        self._gone += len(added)
         try:
             for quad in added:
                 self.store.remove(quad)
@@ -863,6 +909,7 @@ class Engine:
             for _ in range(20):
                 self.store.remove_graph(building)
                 built = self._fixpoint(graph, compiled[0], None, into=building)
+                self._gone += len(built)
                 # What was derived may itself hold axioms: the rules are read again with it, until they stay.
                 again = reasoner.compile(self.store, known + [building], self.settings.reasoning)
                 if again[1] == compiled[1]:
@@ -971,8 +1018,10 @@ class Engine:
         for name in list(self.store.named_graphs()):
             if isinstance(name, ox.NamedNode) and (name.value in (earlier_schema, self.schema_derived_graph()) or any(
                     name.value.startswith(i.graph_prefix) and name.value.endswith(i.derived_suffix) for i in every)):
+                held = sum(1 for _ in self.store.quads_for_pattern(None, None, None, name))
                 logger.warning("the graph %s is a derived graph under this configuration: its %d statements are replaced",
-                               name.value, sum(1 for _ in self.store.quads_for_pattern(None, None, None, name)))
+                               name.value, held)
+                self._gone += held
                 self.store.remove_graph(name)
         if self.schema_derived_graph():
             self._full(SCHEMA)

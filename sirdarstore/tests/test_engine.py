@@ -1,9 +1,15 @@
 """Inference per graph, kept up to date, and the store on disk."""
 
+import gc
+import re
+import sys
+import threading
+
 import pytest
 
-from sirdarstore import Engine, Inference, Reasoning, ReasoningError, Settings, StoreError, WriteRefused
-from sirdarstore.update import UpdateRefused
+from sirdarstore import (Engine, Inference, Reasoning, ReasoningError, Settings, StoreError, UpdateRefused,
+                         WriteRefused)
+from sirdarstore.update import REMEMBERED, uses_service
 
 PRE = ("PREFIX ex: <http://example.org/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n"
        "PREFIX owl: <http://www.w3.org/2002/07/owl#>\n")
@@ -225,6 +231,84 @@ def test_a_removal_between_nodes_that_hold_each_other_up_through_an_inverse():
     result = engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:eve ex:wifeOf ex:adam }} }}")
     assert not result.full_recompute
     assert count(engine, "?a ex:marriedTo ?b", north_view()) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_a_removal_beside_a_node_with_many_links_follows_the_nodes_it_touches():
+    # The campaign has far more offers than the limit. Each has its campaign through the inverse, so the
+    # campaign reads them all, but only the offer that goes can have held up anything with it.
+    engine = make()
+    seed(engine)
+    engine.settings.focus_limit = 50
+    g = f"GRAPH <{NORTH}>"
+    offers = " . ".join(f"ex:big ex:hasPart ex:part{n} . ex:part{n} ex:name 'part {n}'" for n in range(300))
+    engine.update(PRE + f"INSERT DATA {{ {g} {{ {offers} . ex:north-o1 ex:usedOffer ex:part7 }} }}")
+    assert count(engine, "ex:north-o1 ex:creditedTo ex:big", north_view()) == 1
+    result = engine.update(PRE + f"DELETE DATA {{ {g} {{ ex:big ex:hasPart ex:part7 }} }}")
+    assert not result.full_recompute
+    assert count(engine, "ex:part7 ex:partOf ?c", north_view()) == 0
+    assert count(engine, "ex:north-o1 ex:creditedTo ex:big", north_view()) == 0
+    assert count(engine, "?o ex:partOf ex:big", north_view()) == 299
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_a_search_that_is_given_up_ends_in_its_own_thread(monkeypatch):
+    # A query of pyoxigraph that is let go in another thread than its own can end the process.
+    lost = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda args: lost.append(str(args.exc_value)))
+    monkeypatch.setattr("sirdarstore.engine.SLICE", 3)
+    engine = make()
+    seed(engine)
+    parts = " . ".join(f"ex:big ex:hasPart ex:part{n}" for n in range(300))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {parts} }} }}")
+
+    def remove():
+        for n in range(5):
+            engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ ex:big ex:hasPart ex:part{n} }} }}")
+
+    gc.disable()  # what the writer leaves behind is collected here, in this thread
+    try:
+        writer = threading.Thread(target=remove)
+        writer.start()
+        writer.join()
+        gc.collect()
+    finally:
+        gc.enable()
+    assert lost == []
+    assert count(engine, "?o ex:partOf ex:big", north_view()) == 295
+
+
+def test_a_circle_with_more_nodes_than_the_limit_is_derived_in_full():
+    engine = make()
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{SCHEMA}> {{ ex:near a owl:SymmetricProperty , owl:TransitiveProperty }} }}")
+    chain = " . ".join(f"ex:n{n} ex:near ex:n{n + 1}" for n in range(20))
+    engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {chain} }} }}")
+    engine.settings.focus_limit = 10
+    result = engine.update(PRE + f"DELETE DATA {{ GRAPH <{NORTH}> {{ ex:n9 ex:near ex:n10 }} }}")
+    assert result.full_recompute == [NORTH]
+    assert count(engine, "ex:n0 ex:near ex:n20", north_view()) == 0
+    assert all(diff == [0, 0] for diff in engine.verify().values())
+
+
+def test_the_limit_grows_with_the_graph_between_its_bounds(monkeypatch):
+    monkeypatch.setattr("sirdarstore.engine.FEW", 10)
+    monkeypatch.setattr("sirdarstore.engine.MANY", 60)
+    engine = make()
+    seed(engine)
+    made = iter(range(10_000))
+
+    def write(nodes: int) -> bool:
+        """Adds a statement about so many new nodes; whether the whole graph was derived for it."""
+        data = " . ".join(f"ex:new{next(made)} a ex:Apples" for _ in range(nodes))
+        return bool(engine.update(PRE + f"INSERT DATA {{ GRAPH <{NORTH}> {{ {data} }} }}").full_recompute)
+
+    assert not write(10) and write(11)  # a small graph: the lower bound
+    write(75)  # 102 subjects: a quarter, the new ones counted, is between the bounds
+    assert not write(24) and write(45)  # of 126 and of 171
+    write(300)  # and here it is above the upper one
+    assert not write(60) and write(61)
+    engine.settings.focus_limit = 5  # a limit that is set is taken as it is
+    assert not write(5) and write(6)
     assert all(diff == [0, 0] for diff in engine.verify().values())
 
 
@@ -507,3 +591,18 @@ def test_a_name_or_a_text_that_holds_the_word_service_is_no_call():
     engine.update(PRE + "INSERT { GRAPH <urn:t:plain> { ?s ex:seen ?service } } "
                         "WHERE { GRAPH <urn:t:plain> { ?s ex:myservice ?service } }")
     assert objects(engine, "urn:t:plain", "seen") == ["http://example.org/service#b"]
+
+
+def test_the_answer_about_a_service_call_is_remembered(monkeypatch):
+    asked = []
+    monkeypatch.setattr("sirdarstore.update._SERVICE", type("Counted", (), {
+        "search": lambda _, text: "service" in text.lower(),
+        "sub": lambda _, other, text: asked.append(text) or re.sub("service", other, text, flags=re.IGNORECASE)})())
+    call = "SELECT * WHERE { SERVICE <http://127.0.0.1:9/remembered> { ?s ?p ?o } }"
+    name = "SELECT * WHERE { ?s ?p 'remembered service' }"
+    for _ in range(3):
+        assert uses_service(call) and not uses_service(name) and not uses_service("SELECT * WHERE { ?s ?p ?o }")
+    assert sorted(asked) == sorted([call, name])
+    long = name + " #" + "x" * REMEMBERED  # a long query is asked about each time, and not kept
+    assert not uses_service(long) and not uses_service(long)
+    assert asked.count(long) == 2

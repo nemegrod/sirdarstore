@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import itertools
 import json
 import logging
 import os
@@ -56,6 +57,8 @@ LOCK = "LOCK"
 SCHEMA = ""  # stands for the schema graphs where a data graph is named
 NO_SERVICE = "SERVICE is switched off in this store, or the query, which holds the word, could not be read."
 BUILDING = "/building"  # a derived graph is built in <derived graph>/building before it is swapped in
+FEW, MANY = 5_000, 20_000  # the bounds of the limit that the store sets itself, see `Settings.focus_limit`
+SLICE = 100  # the rows a search walks before the other one has its turn
 
 
 class StoreError(RuntimeError):
@@ -79,7 +82,10 @@ class Settings:
     schema_derived_graph: str = ""  # the derived graph of the schema; '': <first schema graph>/inferred
     inference: list[Inference] = field(default_factory=list)
     reasoning: Reasoning = field(default_factory=Reasoning)
-    focus_limit: int = 5000
+    # A write that touches more nodes than this derives its whole graph again. None: a quarter of the
+    # graph's subjects, about where that becomes the faster way, but at least FEW, since a read does not
+    # see such a write whole, and at most MANY, since reads wait while fewer nodes are followed.
+    focus_limit: Optional[int] = None
     checkpoint_bytes: int = 32 * 1024 * 1024
     allow_service: bool = False  # SPARQL SERVICE makes the store call other servers
 
@@ -116,6 +122,48 @@ def _graph_iri(quad: ox.Quad) -> Optional[str]:
     return quad.graph_name.value if isinstance(quad.graph_name, ox.NamedNode) else None
 
 
+class _Search:
+    """Everything that can be reached from `start` over `steps`, walked a few rows at a time. Each step is
+    a pattern over ?reader and ?read, followed from the variable `at` to the variable `to`."""
+
+    def __init__(self, store: ox.Store, steps: list[tuple[str, list]], start: set, at: str, to: str):
+        self.seen = set(start)
+        self.links: dict = {}  # node -> the nodes it was reached from
+        self.done = False  # everything was reached
+        self.stuck = False  # a blank node was reached: it cannot be named in a query
+        self._rows = self._run(store, steps, at, to)
+
+    def _run(self, store, steps, at, to):
+        frontier = self.seen
+        while frontier:
+            found = set()
+            ordered = sorted(str(term) for term in frontier)  # a path may pass through a literal
+            for pattern, dataset in steps:
+                for i in range(0, len(ordered), 200):
+                    query = f"SELECT DISTINCT ?{at} ?{to} WHERE {{ VALUES ?{at} {{ {' '.join(ordered[i:i + 200])} }} {pattern} }}"
+                    for row in store.query(query, default_graph=dataset):
+                        node = row[to]
+                        if isinstance(node, ox.BlankNode):
+                            self.stuck = True
+                            return
+                        self.links.setdefault(node, set()).add(row[at])
+                        if node not in self.seen:
+                            self.seen.add(node)
+                            found.add(node)
+                        yield
+            frontier = found
+        self.done = True
+
+    def walk(self, rows: int) -> None:
+        for _ in itertools.islice(self._rows, rows):
+            pass
+
+    def close(self) -> None:
+        """Gives up a query that is half read. It must go in the thread that started it: left to the
+        garbage collector it can end in another one, and pyoxigraph brings the process down for that."""
+        self._rows.close()
+
+
 class Engine:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -135,6 +183,7 @@ class Engine:
         self._next_query = 0
         self.broken: Optional[str] = None
         self._dirty: set[str] = set()
+        self._limits: dict[str, int] = {}  # data graph -> its limit, counted once in a write that needs it
         self._gate = Gate()  # closed while a write is half applied: no read is started then
         self._hold = False  # a write is being taken back: the gate stays closed until it is done
         self._building: Optional[ox.NamedNode] = None  # the graph a whole derivation is being built in
@@ -478,6 +527,7 @@ class Engine:
         added: list[ox.Quad] = []
         if not self.settings.reasoning.active or not (gone or came):
             return removed, added
+        self._limits.clear()
         by_graph: dict[Optional[str], tuple[list[ox.Quad], list[ox.Quad]]] = {}
         for side, quads in enumerate((gone, came)):
             for quad in quads:
@@ -530,6 +580,20 @@ class Engine:
     def _dataset(self, graph: str) -> list[ox.NamedNode]:
         return self._known(graph) + [self._target(graph)]
 
+    def _too_many(self, graph: str, nodes: int) -> bool:
+        """Whether deriving the whole of `graph` again is the better way to follow a write that touches
+        so many nodes."""
+        limit = self.settings.focus_limit
+        if limit is None:
+            if nodes <= FEW:  # so few are never too many, and the subjects are not counted for them
+                return False
+            if graph not in self._limits:
+                query = "SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s ?p ?o }"
+                row = next(iter(self.store.query(query, default_graph=[ox.NamedNode(graph)])))
+                self._limits[graph] = min(max(int(row["n"].value) // 4, FEW), MANY)
+            limit = self._limits[graph]
+        return nodes > limit
+
     def _readers(self, graph: str, rules: list[Rule], quads: Iterable[ox.Quad], stated: bool) -> Optional[set[str]]:
         """The subjects whose derivation reads one of `quads`, or None when they cannot be named."""
         dataset = self._dataset(graph)
@@ -564,7 +628,7 @@ class Engine:
                     if not isinstance(row["focus"], ox.NamedNode):
                         return None
                     foci.add(row["focus"].value)
-                if len(foci) > self.settings.focus_limit:
+                if self._too_many(graph, len(foci)):
                     return None
         return foci
 
@@ -575,43 +639,41 @@ class Engine:
 
         A node reads another along a rule's `reach`, or through one statement that points at it over
         an `inverse` predicate. That one statement can only hold up something old when it is itself
-        derived, so those steps are followed in the derived graph only."""
+        derived, so those steps are followed in the derived graph only.
+
+        Two searches take turns, one over what the members read and one over what reads them. The
+        circle lies within both, so the one that ends first settles it: a node with many links is
+        walked to all of them only when as much is found on the other side."""
         reach = sorted({f"({rule.reach})" for rule in rules if rule.reach})
         inverse = sorted({predicate for rule in rules for predicate in rule.inverse})
         if not members or not (reach or inverse):
             return set()
         steps = []
         if reach:
-            steps.append((f"?node ({'|'.join(reach)}) ?next", self._dataset(graph)))
+            steps.append((f"?reader ({'|'.join(reach)}) ?read", self._dataset(graph)))
         if inverse:
-            steps.append((f"?next ?p ?node . FILTER(?p IN ({', '.join(f'<{p}>' for p in inverse)}))",
+            steps.append((f"?read ?p ?reader . FILTER(?p IN ({', '.join(f'<{p}>' for p in inverse)}))",
                           [self._target(graph)]))
         start = {ox.NamedNode(iri) for iri in members}
-        seen, frontier = set(start), set(start)
-        readers: dict = {}  # node -> the nodes that read it
-        while frontier:
-            found = set()
-            ordered = sorted(str(term) for term in frontier)  # a path may pass through a literal
-            for pattern, dataset in steps:
-                for at in range(0, len(ordered), 200):
-                    query = f"SELECT DISTINCT ?node ?next WHERE {{ VALUES ?node {{ {' '.join(ordered[at:at + 200])} }} {pattern} }}"
-                    for row in self.store.query(query, default_graph=dataset):
-                        if isinstance(row["next"], ox.BlankNode):
-                            return None
-                        readers.setdefault(row["next"], set()).add(row["node"])
-                        if row["next"] not in seen:
-                            found.add(row["next"])
-            seen |= found
-            if len(seen) > self.settings.focus_limit:
-                return None
-            frontier = found
-        back, todo = set(start), list(start)  # of what the members read: what reads a member in turn
+        searches = [_Search(self.store, steps, start, at, to) for at, to in (("read", "reader"), ("reader", "read"))]
+        try:
+            while not any(search.done for search in searches):
+                going = [s for s in searches if not s.stuck and not self._too_many(graph, len(s.seen))]
+                if not going:
+                    return None
+                for search in going:
+                    search.walk(SLICE)
+        finally:
+            for search in searches:
+                search.close()
+        links = next(search.links for search in searches if search.done)
+        circle, todo = set(start), list(start)  # of what was found: what leads back to a member
         while todo:
-            for node in readers.get(todo.pop(), ()):
-                if node not in back:
-                    back.add(node)
+            for node in links.get(todo.pop(), ()):
+                if node not in circle:
+                    circle.add(node)
                     todo.append(node)
-        return {term.value for term in back if isinstance(term, ox.NamedNode)}
+        return {term.value for term in circle if isinstance(term, ox.NamedNode)}
 
     def _focused(self, graph: str, rules: list[Rule], gone: list[ox.Quad], came: list[ox.Quad]):
         """Derives again for the subjects a change touches. Returns (removed, added), or None when the
@@ -677,7 +739,7 @@ class Engine:
             if fresh is not None and gone:
                 circle = look(lambda: self._circle(graph, rules, fresh))
                 fresh = None if circle is None else fresh | circle
-            if fresh is None or len(foci | fresh) > self.settings.focus_limit:
+            if fresh is None or self._too_many(graph, len(foci | fresh)):
                 for quad in now:
                     self.store.remove(quad)
                 self.store.extend(before)

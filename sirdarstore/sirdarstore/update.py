@@ -18,6 +18,7 @@ graph are refused with `UpdateRefused`.
 
 from __future__ import annotations
 
+import functools
 import re
 import secrets
 import string
@@ -55,6 +56,7 @@ class Token:
 
 
 _SERVICE = re.compile("service", re.IGNORECASE)
+REMEMBERED = 20_000  # the longest query, in characters, that the answer is kept for
 
 
 def uses_service(query: str) -> bool:
@@ -62,14 +64,18 @@ def uses_service(query: str) -> bool:
     is replaced by a random one wherever it stands. In a name, a string or a comment that changes
     nothing for the parser; in the place of the keyword the query can no longer be read. A query that
     holds the word and cannot be read in the first place is taken for one that uses it."""
+    if not _SERVICE.search(query):
+        return False
+    return _asked(query) if len(query) <= REMEMBERED else _ask(query)
+
+
+def _ask(query: str) -> bool:
     words: dict[str, str] = {}
 
     def other(match: re.Match) -> str:  # one word for each spelling: ?service and ?Service are two variables
         return words.setdefault(match.group(), "".join(secrets.choice(string.ascii_lowercase) for _ in range(8)))
 
     probe = _SERVICE.sub(other, query)
-    if not words:
-        return False
     try:
         ox.Store().query(probe)
     except SyntaxError:
@@ -77,6 +83,10 @@ def uses_service(query: str) -> bool:
     except (RuntimeError, ValueError, OSError):  # it was read, and holds no call
         return False
     return False
+
+
+# The parser can take as long as the query itself, so the answers for the last queries are kept.
+_asked = functools.lru_cache(maxsize=256)(_ask)
 
 
 def names_dataset(text: str) -> bool:
